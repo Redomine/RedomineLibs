@@ -51,6 +51,11 @@ SECTION_ALIASES = {
     u"ЭОМ": (u"EOM", u"ЭОМ"),
 }
 PARKING_ALIASES = (u"PRK", u"Паркинг")
+AR_WORKSET_NAMES = {
+    u"K{}".format(number): u"00_Связи_RVT_01_АР_(K{})".format(number)
+    for number in range(1, 11)
+}
+AR_WORKSET_NAMES[u"PRK"] = u"00_Связи_RVT_01_АР_(Паркинг)"
 
 
 class EditorReport:
@@ -137,6 +142,28 @@ def get_sections(name):
     return tuple(sorted(sections))
 
 
+def get_building_codes(name):
+    return {
+        u"K" + code[1:].lstrip(u"0")
+        for code in NAME_PART.findall(normalize_code(name))
+        if re.match(ur"^K[0-9]+$", code)
+    }
+
+
+def get_building_candidates(candidates, buildings):
+    exact = []
+    general = []
+    for workset in candidates:
+        codes = get_building_codes(workset.Name)
+        if buildings & codes:
+            exact.append(workset)
+        elif not codes:
+            general.append(workset)
+    if exact or buildings.intersection(AR_WORKSET_NAMES):
+        return exact
+    return general
+
+
 def set_link_ws(link, ws):
     param = link.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
     if not param.IsReadOnly:
@@ -179,22 +206,23 @@ class WorksetChoiceWindow(forms.WPFWindow):
             yield choice, choice.candidates[index - 1] if index > 0 else None
 
 
-def record_unmatched(unmatched, sections, link, workset_table):
+def record_unmatched(unmatched, sections, link, workset_table, candidates=()):
     link_workset = workset_table.GetWorkset(link.WorksetId)
     workset_name = link_workset.Name if link_workset else u"не определён"
-    unmatched.setdefault(sections, []).append((link.Name, workset_name))
+    candidate_names = tuple(sorted(ws.Name for ws in candidates))
+    unmatched.setdefault((sections, candidate_names), []).append((link.Name, workset_name))
 
 
-def show_workset_report(link_count, matched_count, unmatched, link_worksets, worksets_by_section):
+def show_workset_report(link_count, matched_count, unmatched, link_worksets):
     if not link_count:
         print u"В текущей модели нет экземпляров связей Revit."
         return
 
     missing_count = 0
     ambiguous_count = 0
-    for sections, links in unmatched.items():
+    for (sections, candidate_names), links in unmatched.items():
         if len(sections) == 1:
-            if worksets_by_section.get(sections[0]):
+            if candidate_names:
                 ambiguous_count += len(links)
             else:
                 missing_count += len(links)
@@ -204,17 +232,16 @@ def show_workset_report(link_count, matched_count, unmatched, link_worksets, wor
            u"Рабочий набор не найден: {} | Несколько подходящих наборов: {} | Пропущено: {}").format(
                link_count, matched_count, missing_count, ambiguous_count, skipped_count)
 
-    for sections, links in sorted(unmatched.items()):
+    for (sections, candidate_names), links in sorted(unmatched.items()):
         if not sections:
             reason = u"В имени файла не распознан раздел"
         elif len(sections) > 1:
             reason = u"В имени файла несколько разделов: {}".format(u", ".join(sections))
         else:
             section = sections[0]
-            candidates = worksets_by_section.get(section, [])
-            if candidates:
+            if candidate_names:
                 reason = u"{} — несколько подходящих наборов: {}".format(
-                    section, u"; ".join(sorted(ws.Name for ws in candidates)))
+                    section, u"; ".join(candidate_names))
             else:
                 reason = u"{} — нет подходящего рабочего набора с маркером «{}»".format(
                     section, LINK_WORKSET_MARKER)
@@ -248,6 +275,7 @@ def main():
 
     unmatched = {}
     assignments = []
+    planned_worksets = {}
     choices_by_type = {}
     link_instances = FilteredElementCollector(doc) \
         .OfClass(RevitLinkInstance) \
@@ -260,6 +288,17 @@ def main():
         file_name = link.Name.split(u" : ", 1)[0]
         sections = get_sections(file_name)
         candidates = worksets_by_section.get(sections[0], []) if len(sections) == 1 else []
+        ar_code = None
+        if sections == (u"АР",):
+            buildings = get_building_codes(file_name)
+            if len(buildings) == 1:
+                ar_code = next(iter(buildings))
+            if ar_code or buildings.intersection(AR_WORKSET_NAMES):
+                candidates = get_building_candidates(candidates, buildings)
+        elif sections == (u"АР паркинг",) and u"PRK" in NAME_PART.findall(normalize_code(file_name)):
+            ar_code = u"PRK"
+
+        workset_name = AR_WORKSET_NAMES.get(ar_code)
         if len(candidates) == 1:
             assignments.append((link, candidates[0]))
         elif candidates:
@@ -268,6 +307,8 @@ def main():
                 choices_by_type[type_id] = WorksetChoice(
                     file_name, sections, sorted(candidates, key=lambda ws: ws.Name), [])
             choices_by_type[type_id].links.append(link)
+        elif workset_name and doc.IsWorkshared:
+            planned_worksets.setdefault(workset_name, []).append(link)
         else:
             record_unmatched(unmatched, sections, link, workset_table)
 
@@ -280,16 +321,27 @@ def main():
         for choice, workset in dialog.selections():
             for link in choice.links:
                 if workset is None:
-                    record_unmatched(unmatched, choice.sections, link, workset_table)
+                    record_unmatched(unmatched, choice.sections, link, workset_table, choice.candidates)
                 else:
                     assignments.append((link, workset))
 
-    if assignments:
-        with revit.Transaction("BIM: Сопоставление РН"):
+    if assignments or planned_worksets:
+        with revit.Transaction("BIM: Сопоставление РН") as transaction:
+            for name, links in sorted(planned_worksets.items()):
+                workset = Workset.Create(doc, name)
+                link_worksets.append(workset)
+                assignments.extend((link, workset) for link in links)
             for link, workset in assignments:
                 set_link_ws(link, workset)
 
-    show_workset_report(link_instances.Count, len(assignments), unmatched, link_worksets, worksets_by_section)
+        if transaction.status != TransactionStatus.Committed:
+            print u"Revit не подтвердил транзакцию сопоставления рабочих наборов."
+            return
+
+        for name in sorted(planned_worksets):
+            print u"Создан рабочий набор: {}".format(name)
+
+    show_workset_report(link_instances.Count, len(assignments), unmatched, link_worksets)
     report.show_report()
 
 
