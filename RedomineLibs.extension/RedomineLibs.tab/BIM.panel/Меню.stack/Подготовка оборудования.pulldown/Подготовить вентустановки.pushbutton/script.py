@@ -30,6 +30,7 @@ import codecs
 import datetime
 import re
 import traceback
+from stage_timing import configure_timing, timed_call
 
 
 uiapp = __revit__  # UIApplication
@@ -37,7 +38,7 @@ app = uiapp.Application  # Application
 
 FOLDER_DONE = u"Готово"
 FOLDER_ARCHIVE = u"Архив"
-LOG_FILE_NAME = u"Пересоздать_фитинги.log"
+LOG_FILE_NAME = u"Подготовить_вентустановки.txt"
 LOG_PATH = None
 REVIT_BACKUP_RE = re.compile(r"\.\d{4}\.rfa$", re.IGNORECASE)
 
@@ -72,7 +73,10 @@ class SettingsWindow(forms.WPFWindow):
         self.result = None
         self.config = script.get_config(SETTINGS_SECTION)
         self.child_names_check.IsChecked = getattr(self.config, "child_names", False)
+        self.unshare_check.IsChecked = getattr(self.config, "unshare_nested", False)
+        self.shared_types_check.IsChecked = getattr(self.config, "shared_parameters_as_type", False)
         self.names_check.IsChecked = getattr(self.config, "names", False)
+        self.case_sensitive_check.IsChecked = getattr(self.config, "name_case_sensitive", True)
         self.codes_check.IsChecked = getattr(self.config, "codes", False)
         self.formulas_check.IsChecked = getattr(self.config, "formulas", False)
         self.name_rules_text.Text = getattr(self.config, "name_rules", NAME_KEYS)
@@ -81,7 +85,10 @@ class SettingsWindow(forms.WPFWindow):
     def run_click(self, sender, args):
         settings = {
             "child_names": bool(self.child_names_check.IsChecked),
+            "unshare_nested": bool(self.unshare_check.IsChecked),
+            "shared_parameters_as_type": bool(self.shared_types_check.IsChecked),
             "names": bool(self.names_check.IsChecked),
+            "name_case_sensitive": bool(self.case_sensitive_check.IsChecked),
             "codes": bool(self.codes_check.IsChecked),
             "formulas": bool(self.formulas_check.IsChecked),
         }
@@ -97,7 +104,10 @@ class SettingsWindow(forms.WPFWindow):
             return
 
         self.config.child_names = settings["child_names"]
+        self.config.unshare_nested = settings["unshare_nested"]
+        self.config.shared_parameters_as_type = settings["shared_parameters_as_type"]
         self.config.names = settings["names"]
+        self.config.name_case_sensitive = settings["name_case_sensitive"]
         self.config.codes = settings["codes"]
         self.config.formulas = settings["formulas"]
         self.config.name_rules = self.name_rules_text.Text
@@ -136,6 +146,7 @@ def log_message(message, exc=None):
         text = u"{}\n{}".format(text, safe_text(traceback.format_exc()))
 
     print(text)
+    sys.stdout.flush()
 
     if not LOG_PATH:
         return
@@ -299,21 +310,52 @@ def trim_adsk_leading_spaces(family_doc):
         if original_type is not None:
             manager.CurrentType = original_type
 
+def make_shared_parameters_type(family_doc):
+    """Family-document equivalent of rebinding project parameters as type.
+
+    MakeType retains the existing shared definition; BindingMap.ReInsert is
+    for project bindings and must not be used in an RFA document.
+    Runs inside the caller's preparation transaction, which rolls back on error.
+    """
+    manager = family_doc.FamilyManager
+    parameters = [parameter for parameter in manager.Parameters
+                  if parameter.IsShared and parameter.IsInstance]
+    for parameter in parameters:
+        name = parameter.Definition.Name
+        guid = parameter.GUID
+        try:
+            timed_call(u"MakeType: {} / {}".format(family_doc.Title, name),
+                       manager.MakeType, parameter)
+            if parameter.IsInstance or not parameter.IsShared or parameter.GUID != guid:
+                raise RuntimeError(u"Revit не сохранил общий параметр типоразмера с исходным GUID.")
+        except Exception as error:
+            raise RuntimeError(u"Не удалось сделать общий параметр «{}» параметром типа: {}".format(
+                name, error))
+    return len(parameters)
+
+
 def process_adsk_parameters(family_doc, family_name, settings):
-    trim_adsk_leading_spaces(family_doc)
-    is_params_exist(family_doc, family_name)
+    if settings["shared_parameters_as_type"]:
+        count = timed_call(u"Перевод общих параметров в параметры типа",
+                           make_shared_parameters_type, family_doc)
+        log_message(u"[Параметры] Переведено общих параметров в параметры типа: {}".format(count))
+
+    timed_call(u"Удаление начальных пробелов ADSK по типоразмерам", trim_adsk_leading_spaces, family_doc)
+    timed_call(u"Проверка наличия ADSK-параметров", is_params_exist, family_doc, family_name)
 
     if settings["child_names"]:
-        process_nested_families(family_doc)
+        timed_call(u"Исключение вложений из наименования", process_nested_families, family_doc)
 
     if settings["names"]:
-        set_installation_name(family_doc, family_name, settings["name_rules"])
+        timed_call(u"Назначение наименования установки", set_installation_name,
+                   family_doc, family_name, settings["name_rules"], settings["name_case_sensitive"])
 
     if settings["codes"]:
-        set_fam_param_value(family_doc, "ADSK_Код изделия", "")
+        timed_call(u"Очистка кода изделия", set_fam_param_value, family_doc, "ADSK_Код изделия", "")
     if settings["formulas"]:
         for param_name, formula in settings["formula_rules"]:
-            set_fam_param_formula(family_doc, param_name, formula)
+            timed_call(u"Назначение формулы: {}".format(param_name),
+                       set_fam_param_formula, family_doc, param_name, formula)
 
     return True
 
@@ -327,9 +369,11 @@ def process_nested_families(family_doc):
         if name_param:
             name_param.Set("!Не учитывать")
 
-def set_installation_name(family_doc, family_name, name_rules):
+def set_installation_name(family_doc, family_name, name_rules, case_sensitive=True):
+    search_name = family_name if case_sensitive else unicode(family_name).lower()
     for key, value in name_rules:
-        if key in family_name:
+        search_key = key if case_sensitive else unicode(key).lower()
+        if search_key in search_name:
             set_fam_param_value(family_doc, "ADSK_Наименование", value)
             break
 
@@ -402,6 +446,9 @@ def main():
 
     families_folder = select_families_folder()
     init_log(families_folder)
+    configure_timing(log_message)
+    log_message(u"[Настройки] Общие параметры в тип: {}; необщие вложения: {}".format(
+        settings["shared_parameters_as_type"], settings["unshare_nested"]))
 
     try:
         done_dir, archive_dir = ensure_output_dirs(families_folder)
@@ -434,7 +481,8 @@ def main():
     for family_path in family_files:
         log_message(u"[Инфо] Обработка семейства:\n{}".format(path_info(family_path)))
 
-        if not move_copy_family(family_path, archive_dir, copy=True): # Копируем исходники для бэкапа
+        if not timed_call(u"Архивирование: {}".format(family_path),
+                          move_copy_family, family_path, archive_dir, copy=True):
             log_message(u"[Пропущено] Семейство не обработано, потому что не удалось создать бэкап:\n{}".format(path_info(family_path)))
             continue
 
@@ -443,7 +491,7 @@ def main():
             continue
 
         try:
-            file_locked = is_file_locked(family_path)
+            file_locked = timed_call(u"Проверка блокировки файла", is_file_locked, family_path)
         except Exception as lock_err:
             log_message(
                 u"[Ошибка] Не удалось проверить доступность файла перед открытием.\n{}\nОшибка: {}".format(
@@ -466,7 +514,8 @@ def main():
         try:
             model_path = ModelPathUtils.ConvertUserVisiblePathToModelPath(family_path)
             open_opts = OpenOptions()
-            family_doc = app.OpenDocumentFile(model_path, open_opts)
+            family_doc = timed_call(u"OpenDocumentFile: {}".format(family_path),
+                                    app.OpenDocumentFile, model_path, open_opts)
         except Exception as open_err:
             log_message(
                 u"[Ошибка открытия] Revit не смог открыть файл семейства.\n{}\nОшибка: {}".format(
@@ -479,30 +528,37 @@ def main():
 
         try:
             t = Transaction(family_doc, "Подготовка семейств")
-            t.Start()
+            timed_call(u"Начало транзакции подготовки", t.Start)
 
             family_name = os.path.splitext(os.path.basename(family_path))[0]
-            process_adsk_parameters(family_doc, family_name, settings)
+            timed_call(u"Обработка параметров: {}".format(family_name),
+                       process_adsk_parameters, family_doc, family_name, settings)
 
-            if connect_duct_connectors(family_doc):
+            if timed_call(u"Обработка воздуховодных соединителей", connect_duct_connectors, family_doc):
                 updated = True
 
-            t.Commit()
+            timed_call(u"Commit транзакции подготовки", t.Commit)
 
-            family_doc.Save()
+            if settings["unshare_nested"]:
+                from nested_families import make_all_nested_not_shared
+                count = timed_call(u"Все уровни вложений: {}".format(family_name),
+                                   make_all_nested_not_shared, family_doc)
+                log_message(u"[Вложения] Заменено общих вложений: {}".format(count))
+
+            timed_call(u"Save: {}".format(family_path), family_doc.Save)
             saved_successfully = True
 
         except Exception as e:
             log_message(u"[Ошибка обработки] {}\nОшибка: {}".format(path_info(family_path), safe_text(e)), e)
             if t and t.HasStarted() and not t.HasEnded():
                 try:
-                    t.RollBack()
+                    timed_call(u"Откат транзакции подготовки", t.RollBack)
                 except Exception as rollback_err:
                     log_message(u"[Внимание] Не удалось откатить транзакцию.\nОшибка: {}".format(safe_text(rollback_err)), rollback_err)
         finally:
             if family_doc:
                 try:
-                    family_doc.Close(False)
+                    timed_call(u"Close: {}".format(family_path), family_doc.Close, False)
                 except Exception as close_err:
                     log_message(u"[Внимание] Не удалось закрыть документ семейства.\n{}\nОшибка: {}".format(
                         path_info(family_path),
@@ -510,10 +566,11 @@ def main():
                     ), close_err)
 
         if updated and saved_successfully:
-            move_copy_family(family_path, done_dir)
+            timed_call(u"Перемещение в Готово: {}".format(family_path),
+                       move_copy_family, family_path, done_dir)
 
     try:
-        remove_backups(families_folder)
+        timed_call(u"Удаление резервных файлов Revit", remove_backups, families_folder)
     except Exception as cleanup_err:
         log_message(u"[Внимание] Ошибка при удалении резервных файлов Revit.\nОшибка: {}".format(safe_text(cleanup_err)), cleanup_err)
 
