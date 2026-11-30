@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Materialise a calculated spiral in the caller's Revit transaction."""
+"""Materialise a calculated heating route in the caller's Revit transaction."""
 from __future__ import division
 
 import math
@@ -107,7 +107,7 @@ def _runs(branches, join, profiles, first_side, lift, minimum):
     second_side = "right" if first_side == "left" else "left"
     paths = {side: branches[side]["vertices"] for side in (first_side, second_side)}
     if not paths[first_side] or not paths[second_side]:
-        raise ValueError(u"Отсутствуют вершины ветви улитки.")
+        raise ValueError(u"Отсутствуют вершины ветви контура.")
     a, b = paths[first_side][-1], paths[second_side][-1]
     bridge = join["bridge"]
     if bridge is None:
@@ -223,7 +223,7 @@ def _verify_chain(placed, fittings):
                                (placed[-1], placed[-1].end_id, placed[-1].run.end)):
         inlet = item.pipe.ConnectorManager.Lookup(index)
         if inlet.IsConnected or inlet.Origin.DistanceTo(point) > POSITION_TOL:
-            raise ValueError(u"Вход улитки должен оставаться свободным в расчётной точке.")
+            raise ValueError(u"Вход контура должен оставаться свободным в расчётной точке.")
 
 
 def build_pipes(document, region_id, branches, join, ends, first_side, lift, max_length_m):

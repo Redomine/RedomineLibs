@@ -2,6 +2,9 @@
 """Paired serpentine walk with a geometric check before each U-turn."""
 from __future__ import division
 
+from serpentine_frame import inlet_frame
+from serpentine_validation import validate_route, _continuation_distance
+
 import copy
 
 from floor_heating_geometry import (TOLERANCE, _advance, _inside,
@@ -9,8 +12,9 @@ from floor_heating_geometry import (TOLERANCE, _advance, _inside,
 from floor_heating_pair import _append_branch_segment, _entry_at_depth
 from vector_walk import (_finish_route, _initial_branch,
                          _intermediate_checkpoints, _obstacles,
-                         _paired_entry_alignment, _paired_turn_room,
-                         _record, probe_ray)
+                         _paired_entry_alignment,
+                         _record, probe_ray, _valid_join,
+                         _segment_inside_contour)
 
 
 def _negate(direction):
@@ -19,7 +23,8 @@ def _negate(direction):
 
 def _entry_branches(polygon, contour, starts, normal, sweep, offset,
                     spacing, journal):
-    first_side = "right" if sweep[0] > 0 else "left"
+    first_side = ("right" if (starts["right"][0] - starts["left"][0]) * sweep[0] > 0
+                  else "left")
     second_side = "left" if first_side == "right" else "right"
     first_raw = _entry_at_depth(polygon, starts[first_side], normal, offset)
     if _inside(first_raw, contour):
@@ -56,9 +61,10 @@ def _append_move(branch, side, direction, length, turn, round_index,
     start = branch["vertices"][-1]
     end = _advance(start, direction, length)
     merged = _append_branch_segment(branch, end)
-    branch["heading"] = direction
-    if turn:
+    if turn and abs(branch["heading"][0] * direction[1] -
+                    branch["heading"][1] * direction[0]) > TOLERANCE:
         branch["turns_used"] += 1
+    branch["heading"] = direction
     _record(journal, "serpentine_segment", branch=side, round=round_index,
             start=list(start), end=list(end), length_mm=length,
             direction=list(direction), merged_with_previous=merged,
@@ -67,7 +73,8 @@ def _append_move(branch, side, direction, length, turn, round_index,
 
 def _probe(point, direction, branch, other, contour, spacing):
     return probe_ray(point, direction, contour, branch["segments"],
-                     _obstacles(other, "other_branch"), spacing)
+                     _obstacles(other, "other_branch"), spacing,
+                     boundary_limit_mm=_continuation_distance(point, direction, contour))
 
 
 def _turn_candidate(branches, outer_side, inner_side, sweep, normal,
@@ -75,19 +82,13 @@ def _turn_candidate(branches, outer_side, inner_side, sweep, normal,
                     journal, round_index):
     trial = copy.deepcopy(branches)
     move_log = []
-    for side in (outer_side, inner_side):
-        _append_move(trial[side], side, sweep, travel, True,
-                     round_index, move_log)
-    room_log = []
-    tight = _paired_turn_room(trial, contour, spacing, offset,
-                              room_log, round_index)
-    room_probes = [event for event in room_log
-                   if event["action"] == "paired_turn_room_probe"]
-    if tight:
-        _record(journal, "serpentine_turn_probe", round=round_index,
-                travel_mm=travel, accepted=False, reason="narrow_pair_room",
-                tight_branches=tight, room_probes=room_probes)
-        return None
+    if travel > TOLERANCE:
+        for side in (outer_side, inner_side):
+            _append_move(trial[side], side, sweep, travel, True,
+                         round_index, move_log)
+    # Validate the actual nested turn: the outer branch needs 3 pitches,
+    # the inner needs only 1. A shared 3-pitch test rejects valid narrow ends.
+    room_probes = []
     outer = trial[outer_side]
     inner = trial[inner_side]
     outer_probe = _probe(outer["vertices"][-1], normal, outer, inner,
@@ -127,10 +128,26 @@ def _turn_candidate(branches, outer_side, inner_side, sweep, normal,
     return (trial, move_log) if accepted else None
 
 
+def _closed_candidate(branches, contour, spacing, minimum, max_turns, journal, side):
+    trial = copy.deepcopy(branches)
+    history = list(journal)
+    join = _finish_route(trial, contour, spacing, minimum, history, side)
+    route = {'branches': trial, 'join': join, 'contour': contour}
+    try:
+        length = validate_route(route, minimum, max_turns)
+    except ValueError:
+        return None
+    valid, reason = _valid_join(trial['right']['vertices'], trial['left']['vertices'],
+                                join.get('bridge'), contour, spacing, minimum)
+    return (length, trial, join, history) if valid else None
+
+
+@inlet_frame
 def build_serpentine_route(polygon, right_start, left_start,
                            entry_direction, max_turns, left_to_right=True,
                            offset_mm=200.0, spacing_mm=150.0,
-                           min_segment_mm=1.0, max_rounds=500):
+                           min_segment_mm=1.0, max_rounds=500,
+                           max_length_mm=None):
     """Sweep paired lanes; back off to the last viable paired U-turn."""
     if isinstance(max_turns, bool) or int(max_turns) != max_turns or max_turns < 0:
         raise ValueError("max_turns_must_be_nonnegative_integer")
@@ -152,13 +169,28 @@ def build_serpentine_route(polygon, right_start, left_start,
             left_start=list(starts["left"]),
             entry_direction=list(normal), left_to_right=bool(left_to_right),
             offset_mm=offset_mm, spacing_mm=spacing_mm,
-            max_turns=max_turns, min_segment_mm=min_segment_mm)
+            max_turns=max_turns, min_segment_mm=min_segment_mm,
+            max_length_mm=max_length_mm)
     _record(journal, "offset_contour", vertices=[list(p) for p in contour])
     branches = _entry_branches(polygon, contour, starts, normal, sweep,
                                offset_mm, spacing_mm, journal)
+    journal[0]['first_branch'] = next(event['first_branch'] for event in journal
+                                      if event['action'] == 'serpentine_entry_alignment')
+    journal[0]['second_branch'] = 'left' if journal[0]['first_branch'] == 'right' else 'right'
     stop_reason = "round_limit"
+    best = None
+    length_limited = False
+    full_length = 0.0
     outer_side = "right" if sweep[0] > 0 else "left"
     for round_index in range(1, max_rounds + 1):
+        candidate = _closed_candidate(branches, contour, spacing_mm, min_segment_mm,
+                                      max_turns, journal, outer_side)
+        if candidate is not None:
+            full_length = max(full_length, candidate[0])
+            if max_length_mm is not None and candidate[0] > max_length_mm + TOLERANCE:
+                length_limited = True
+            elif best is None or candidate[0] > best[0]:
+                best = candidate
         if any(branches[side]["turns_used"] >= max_turns
                for side in ("right", "left")):
             stop_reason = "turn_limit"
@@ -182,10 +214,40 @@ def build_serpentine_route(polygon, right_start, left_start,
         travel = min(limits[outer_side]["available_mm"],
                      limits[inner_side]["available_mm"])
         if travel <= min_segment_mm + TOLERANCE:
-            stop_reason = "sweep_blocked"
-            break
+            # A feed at the far boundary can immediately make a U-turn.
+            # Never append a zero-length sweep or stop with an empty field.
+            trial = _turn_candidate(
+                branches, outer_side, inner_side, sweep, normal, 0.0,
+                contour, spacing_mm, offset_mm, min_segment_mm,
+                journal, round_index)
+            if trial is None or any(branches[s]["turns_used"] + 2 > max_turns
+                                    for s in (outer_side, inner_side)):
+                stop_reason = "sweep_blocked"
+                break
+            branches, events = trial
+            for event in events:
+                details = dict(event)
+                details.pop("step", None)
+                _record(journal, details.pop("action"), **details)
+            sweep = _negate(sweep)
+            continue
+        # Preserve a closed sweep before attempting the next paired U-turn.
+        swept = copy.deepcopy(branches)
+        sweep_log = list(journal)
+        for side in (outer_side, inner_side):
+            _append_move(swept[side], side, sweep, travel, True,
+                         round_index, sweep_log)
+        candidate = _closed_candidate(swept, contour, spacing_mm, min_segment_mm,
+                                      max_turns, sweep_log, outer_side)
+        if candidate is not None:
+            full_length = max(full_length, candidate[0])
+            if max_length_mm is not None and candidate[0] > max_length_mm + TOLERANCE:
+                length_limited = True
+            elif best is None or candidate[0] > best[0]:
+                best = candidate
         selected = None
-        if branches[outer_side]["turns_used"] + 2 <= max_turns:
+        if all(branches[s]["turns_used"] + 2 <= max_turns
+               for s in (outer_side, inner_side)):
             candidates = [(travel, "far_limit")]
             candidates.extend((distance, source)
                               for distance, source, kind in
@@ -194,10 +256,14 @@ def build_serpentine_route(polygon, right_start, left_start,
                                   spacing_mm, min_segment_mm,
                                   _obstacles(inner, "other_branch")))
             for corner in contour:
-                distance = ((corner[0] - outer["vertices"][-1][0]) * sweep[0] -
-                            max(min_segment_mm, TOLERANCE))
-                if min_segment_mm + TOLERANCE < distance < travel - TOLERANCE:
-                    candidates.append((distance, "contour_corner"))
+                # A nested turn needs one pitch between the inner and outer
+                # ends. Test both branch origins at real corner offsets.
+                for side in (outer_side, inner_side):
+                    for clearance in (0.0, spacing_mm, -spacing_mm):
+                        distance = ((corner[0] - branches[side]['vertices'][-1][0]) *
+                                    sweep[0] - clearance)
+                        if min_segment_mm + TOLERANCE < distance < travel - TOLERANCE:
+                            candidates.append((distance, "contour_corner"))
             for distance, source in sorted(set(candidates), reverse=True):
                 if distance <= min_segment_mm + TOLERANCE:
                     continue
@@ -229,9 +295,26 @@ def build_serpentine_route(polygon, right_start, left_start,
         sweep = _negate(sweep)
     else:
         round_index = max_rounds
-    join = _finish_route(branches, contour, spacing_mm,
-                         min_segment_mm, journal, outer_side)
+    candidate = _closed_candidate(branches, contour, spacing_mm, min_segment_mm,
+                                  max_turns, journal, outer_side)
+    if candidate is not None:
+        full_length = max(full_length, candidate[0])
+        if max_length_mm is not None and candidate[0] > max_length_mm + TOLERANCE:
+            length_limited = True
+        elif best is None or candidate[0] > best[0]:
+            best = candidate
+    if best is None:
+        raise ValueError("serpentine_no_closed_route_within_limits")
+    length, branches, join, journal = best
+    if length_limited:
+        stop_reason = "length_limit"
+        _record(journal, "closed_length_limit", limit_mm=max_length_mm,
+                length_mm=length, full_length_mm=full_length)
     for side in ("right", "left"):
+        vertices = branches[side]["vertices"]
+        if not all(_segment_inside_contour(a, b, contour)
+                   for a, b in zip(vertices[1:], vertices[2:])):
+            raise ValueError("serpentine_segment_outside_contour")
         branches[side]["stop_reason"] = stop_reason
     turns = {side: branches[side]["turns_used"]
              for side in ("right", "left")}
@@ -247,4 +330,6 @@ def build_serpentine_route(polygon, right_start, left_start,
             "turns_used": turns["right"] + turns["left"],
             "stop_reason": {"right": stop_reason, "left": stop_reason},
             "join": join, "rollback": None,
-            "abandoned_segments": [], "validated": False}
+            "abandoned_segments": [], "validated": True,
+            "length_mm": length, "length_limit_mm": max_length_mm,
+            "length_limit_hit": length_limited, "full_length_mm": full_length}

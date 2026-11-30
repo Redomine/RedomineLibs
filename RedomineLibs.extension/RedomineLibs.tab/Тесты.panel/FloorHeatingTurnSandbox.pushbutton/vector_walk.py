@@ -174,7 +174,8 @@ def start_at_calculated_entries(route):
         valid, reason = _valid_join(
             route["branches"]["right"]["vertices"],
             route["branches"]["left"]["vertices"],
-            route["join"].get("bridge"), route["contour"], spacing, 0.0)
+            route["join"].get("bridge"), route["contour"], spacing, 0.0,
+            allow_contour_compression=route.get("allow_contour_compression", False))
         if not valid:
             raise ValueError(u"Стартовые позиции нарушают геометрию: " + reason)
         # The first visible run leads from the original boundary through the
@@ -219,6 +220,32 @@ def limit_route_length(route, max_total_length_mm, include_bridge=None):
     if (math.isnan(max_total_length_mm) or math.isinf(max_total_length_mm) or
             max_total_length_mm <= 0):
         raise ValueError("max_total_length_must_be_positive_and_finite")
+    header = next(iter(route.get("journal", ())), {})
+    if header.get('action') in ('serpentine_input', 'single_serpentine_input'):
+        # Serpentines are circuits: never return the old disconnected paired
+        # prefix, and always include the physical bridge in the length.
+        from serpentine_validation import validate_route
+        length = validate_route(route)
+        if length <= max_total_length_mm + TOLERANCE:
+            route['length_limit_mm'] = max_total_length_mm
+            route.setdefault('length_limit_hit', False)
+            return route
+        if header['action'] == 'single_serpentine_input':
+            from single_serpentine import build_single_serpentine_route as builder
+        else:
+            from serpentine_walk import build_serpentine_route as builder
+        rebuilt = builder(header['polygon'], header['right_start'], header['left_start'],
+                          header['entry_direction'],
+                          header.get('max_turns', max(route['turns_by_branch'].values())),
+                          left_to_right=header['left_to_right'],
+                          spacing_mm=header['spacing_mm'], offset_mm=header['offset_mm'],
+                          min_segment_mm=header.get('min_segment_mm', 1.0),
+                          max_length_mm=max_total_length_mm)
+        rebuilt = start_at_calculated_entries(rebuilt)
+        validate_route(rebuilt, header.get('min_segment_mm', 1.0),
+                       max_length=max_total_length_mm)
+        rebuilt['area_coverage'] = measure_coverage(rebuilt, header['spacing_mm'])
+        return rebuilt
     if include_bridge is None:
         # Direct callers can replay older journals without the command settings.
         first = next(iter(route.get("journal", ())), {})
@@ -550,9 +577,10 @@ def _distance_to_interval(position, sign, interval):
 
 @timed("probe_ray")
 def probe_ray(point, direction, contour, own_segments, other_obstacles,
-              spacing_mm):
+              spacing_mm, boundary_limit_mm=None):
     """Exact ray limit for an orthogonal contour and orthogonal segments."""
-    boundary_limit = _ray_boundary_distance(point, direction, contour)
+    boundary_limit = (_ray_boundary_distance(point, direction, contour)
+                      if boundary_limit_mm is None else boundary_limit_mm)
     if boundary_limit <= TOLERANCE:
         return {"direction": list(direction), "available_mm": 0.0,
                 "blocker": "boundary", "boundary_limit_mm": boundary_limit,
@@ -1379,7 +1407,8 @@ def _sequential_jog_without_parallel_overlap(first, second):
 
 @timed("_valid_join")
 @memoized_join
-def _valid_join(right, left, bridge, contour, spacing, min_segment):
+def _valid_join(right, left, bridge, contour, spacing, min_segment,
+                allow_contour_compression=False):
     segments = []
     for side, vertices in (("right", right), ("left", left)):
         for index in range(1, len(vertices)):
@@ -1391,10 +1420,8 @@ def _valid_join(right, left, bridge, contour, spacing, min_segment):
                          (segment[1][1] - segment[0][1]) / length)
             if abs(direction[0]) > TOLERANCE and abs(direction[1]) > TOLERANCE:
                 return False, "nonorthogonal_segment"
-            if index == len(vertices) - 1 and (
-                    not _inside(segment[1], contour) or
-                    length > _ray_boundary_distance(segment[0], direction,
-                                                    contour) + TOLERANCE):
+            if index == len(vertices) - 1 and not _segment_inside_contour(
+                    segment[0], segment[1], contour):
                 return False, "outside_contour"
             segments.append((side, index - 1, segment))
     if bridge is not None:
@@ -1403,8 +1430,7 @@ def _valid_join(right, left, bridge, contour, spacing, min_segment):
             return False, "short_bridge"
         direction = ((bridge[1][0] - bridge[0][0]) / length,
                      (bridge[1][1] - bridge[0][1]) / length)
-        if length > _ray_boundary_distance(bridge[0], direction,
-                                           contour) + TOLERANCE:
+        if not _segment_inside_contour(bridge[0], bridge[1], contour):
             return False, "bridge_outside_contour"
         segments.append(("bridge", 0, bridge))
     # Bounds depend only on the segment, not on its comparison partner.
@@ -1434,8 +1460,24 @@ def _valid_join(right, left, bridge, contour, spacing, min_segment):
             other_low_x, other_high_x, other_low_y, other_high_y = bounds[other_index]
             dx = max(low_x - other_high_x, other_low_x - high_x, 0.0)
             dy = max(low_y - other_high_y, other_low_y - high_y, 0.0)
-            if math.sqrt(dx * dx + dy * dy) < spacing - TOLERANCE:
-                return False, "pipe_clearance"
+            clearance = math.sqrt(dx * dx + dy * dy)
+            if clearance <= TOLERANCE:
+                return False, "route_self_intersection"
+            if clearance < spacing - TOLERANCE:
+                on_boundary = any(
+                    _on_segment(segment[0], a, b) and _on_segment(segment[1], a, b)
+                    for segment in (segment_a, segment_b)
+                    for a, b in zip(contour, contour[1:] + contour[:1]))
+                if not (allow_contour_compression and side_a != side_b and on_boundary):
+                    return False, "pipe_clearance"
+    from serpentine_validation import validate_route
+    try:
+        validate_route({'branches': {'right': {'vertices': right},
+                                     'left': {'vertices': left}},
+                        'join': {'connected': True, 'bridge': bridge},
+                        'contour': contour}, min_segment)
+    except ValueError as error:
+        return False, str(error)
     return True, None
 
 

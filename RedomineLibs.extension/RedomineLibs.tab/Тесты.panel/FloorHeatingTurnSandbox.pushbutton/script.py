@@ -269,6 +269,10 @@ def _draw(document, view, branches, join, abandoned_segments,
     title = u"Тёплый пол — трубы и фитинги" if pipe_ends is not None else u"Теплый пол: диагностический фрагмент"
     edit = DB.SubTransaction(document) if document.IsModifiable else DB.Transaction(document, title)
     with _model_edit(edit):
+        if pipe_ends is None and region_id is not None:
+            from diagnostic_routes import replace_diagnostic_lines
+            ids["replaced"] = replace_diagnostic_lines(
+                document, view, region_id, lambda p: _world(p, view))
         if show_abandoned:
             for (first, second), event in zip(abandoned_segments,
                                               abandoned_events):
@@ -329,11 +333,16 @@ def _build_region(document, view, region, selection_method, settings, run_id,
             polygon, right_end["point"], left_end["point"], direction,
             settings["offset_mm"], settings["spacing_mm"])
     minimum_curve_mm = document.Application.ShortCurveTolerance * MM_PER_FOOT
-    pipe_ends = None
-    if settings["algorithm"] == "spiral":
-        from spiral_pipes import MIN_PIPE_MM
-        minimum_curve_mm = max(minimum_curve_mm, MIN_PIPE_MM)
-        pipe_ends = {"right": right_end, "left": left_end}
+    from spiral_pipes import MIN_PIPE_MM
+    minimum_curve_mm = max(minimum_curve_mm, MIN_PIPE_MM)
+    pipe_ends = {"right": right_end, "left": left_end}
+    if settings["algorithm"] != "spiral":
+        # Failure journals must retain the solver input, even if no route exists.
+        journal.data["input"] = {
+            "polygon": [list(p) for p in polygon],
+            "right_start": list(right_start), "left_start": list(left_start),
+            "entry_direction": list(direction),
+            "min_segment_mm": minimum_curve_mm}
     prepared = time.time()
     report_stage(u"Расчёт маршрута", 0.0)
     with RouteProfile() as route_profile:
@@ -343,7 +352,8 @@ def _build_region(document, view, region, selection_method, settings, run_id,
                     polygon, right_start, left_start, direction, limit,
                     left_to_right=settings["route_mode"] == "single_serpentine_left_to_right",
                     offset_mm=settings["offset_mm"], spacing_mm=settings["spacing_mm"],
-                    min_segment_mm=minimum_curve_mm)
+                    min_segment_mm=minimum_curve_mm,
+                    max_length_mm=settings["max_length_m"] * 1000.0)
         elif settings["algorithm"] == "serpentine":
             with timing_scope("build_serpentine_route"):
                 route = build_serpentine_route(
@@ -351,7 +361,8 @@ def _build_region(document, view, region, selection_method, settings, run_id,
                     left_to_right=settings["route_mode"] == "serpentine_left_to_right",
                     offset_mm=settings["offset_mm"],
                     spacing_mm=settings["spacing_mm"],
-                    min_segment_mm=minimum_curve_mm)
+                    min_segment_mm=minimum_curve_mm,
+                    max_length_mm=settings["max_length_m"] * 1000.0)
         else:
             from spiral_native import calculate_spiral
             def spiral_progress(policy, index):
@@ -362,11 +373,15 @@ def _build_region(document, view, region, selection_method, settings, run_id,
             right_start, left_start = starts["right"], starts["left"]
         if settings["algorithm"] != "spiral":
             route = start_at_calculated_entries(route)
-            route = limit_route_length(route, settings["max_length_m"] * 1000.0, include_bridge=False)
+            from serpentine_validation import validate_route
+            validate_route(route, minimum_curve_mm, limit,
+                           settings["max_length_m"] * 1000.0)
             route["area_coverage"] = measure_coverage(route, settings["spacing_mm"])
         first_side = ("left" if clockwise else "right") if settings[
             "algorithm"] == "spiral" else ("right" if settings["route_mode"].endswith(
                 "left_to_right") else "left")
+        if settings["algorithm"] != "spiral":
+            first_side = route['journal'][0].get('first_branch', first_side)
         second_side = "left" if first_side == "right" else "right"
         if (settings["algorithm"] == "serpentine" and
                 route["stop_reason"]["right"] == "sweep_blocked" and
@@ -454,7 +469,7 @@ def main():
                     data = _build_region(document, view, region, selection_method,
                                          settings, run_id, input_cache, journal)
                     route = data["route"]
-                    if settings["algorithm"] != "spiral" or route["join"]["connected"]:
+                    if route["join"]["connected"]:
                         successes.append(identifier)
                     if route["length_limit_hit"]:
                         limited.append(identifier)

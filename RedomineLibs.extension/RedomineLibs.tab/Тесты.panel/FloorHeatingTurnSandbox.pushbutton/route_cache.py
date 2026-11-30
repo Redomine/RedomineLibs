@@ -96,19 +96,22 @@ def memoized_projection(function):
 
 def memoized_join(function):
     @wraps(function)
-    def cached(right, left, bridge, contour, spacing, min_segment):
+    def cached(right, left, bridge, contour, spacing, min_segment,
+               allow_contour_compression=False):
         cache = _active
         if cache is None:
-            return function(right, left, bridge, contour, spacing, min_segment)
+            return function(right, left, bridge, contour, spacing, min_segment,
+                            allow_contour_compression)
         key = (tuple(map(tuple, right)), tuple(map(tuple, left)),
                tuple(map(tuple, bridge)) if bridge is not None else None,
-               contour_key(contour), spacing, min_segment)
+               contour_key(contour), spacing, min_segment, allow_contour_compression)
         result = cache.joins.get(key)
         if result is not None:
             cache.hits += 1
             return result
         cache.misses += 1
-        result = function(right, left, bridge, contour, spacing, min_segment)
+        result = function(right, left, bridge, contour, spacing, min_segment,
+                            allow_contour_compression)
         cache.store(cache.joins, key, result)
         return result
     return cached
