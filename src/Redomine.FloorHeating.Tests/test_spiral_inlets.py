@@ -61,3 +61,77 @@ class SpiralInletTests(unittest.TestCase):
         local = [pipe_end(1, 3100, 1500, 600, 0), pipe_end(2, 3100, 1700, 600, 0)]
         transits = [pipe_end(i, 3100, y, 3500, 0) for i, y in enumerate((2000, 2200), 3)]
         self.assertEqual(local, spiral_inlets(transits + local, polygon))
+
+
+class SpiralFrameTests(unittest.TestCase):
+    def test_rotated_boundary_and_oblique_inlets(self):
+        import math
+        from spiral_frame import SpiralFrame
+        from floor_heating_pair import prepare_spiral_ends, classify_open_ends
+        polygon = [(0, 0), (4200, 0), (4200, 3200), (0, 3200), (0, 1500)]
+        # Different directions and depths; intersections are (0, 1352), (0, 1820).
+        ends = [pipe_end(1, 120, 1400, 500, 200), pipe_end(2, 210, 1700, 700, -400)]
+        for angle in range(360):
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            def vector(p):
+                return (c*p[0]-s*p[1], s*p[0]+c*p[1])
+            def point(p):
+                x, y = vector(p)
+                return (x + 32567, y - 17821)
+            for boundary in (polygon, polygon[::-1]):
+                world = [point(p) for p in boundary]
+                frame = SpiralFrame(world)
+                local = [frame.point(p) for p in world]
+                candidates = [frame.end(dict(e, point=point(e['point']),
+                                            direction_vector=vector(e['direction_vector']))) for e in ends]
+                selected = spiral_inlets(candidates, local)
+                prepared = prepare_spiral_ends(selected, local)
+                right, left, direction, separation = classify_open_ends(prepared)
+                self.assertAlmostEqual(468, separation, places=6)
+                for e in prepared:
+                    expected = point((0, 1352 if e['pipe_id'] == 1 else 1820))
+                    actual = frame.restore(e['point'])
+                    self.assertAlmostEqual(expected[0], actual[0], places=6)
+                    self.assertAlmostEqual(expected[1], actual[1], places=6)
+
+    def test_non_rectilinear_boundary_is_reported(self):
+        from spiral_frame import SpiralFrame
+        with self.assertRaises(ValueError):
+            SpiralFrame([(0, 0), (1000, 0), (1200, 1000), (0, 1000)])
+
+
+    @unittest.skipUnless(sys.platform == 'cli', 'requires pyRevit IronPython and native assembly')
+    def test_native_solver_closes_rotated_oblique_entries(self):
+        import math
+        from spiral_frame import SpiralFrame
+        from floor_heating_pair import prepare_spiral_ends, classify_open_ends
+        from spiral_native import calculate_spiral
+        polygon = [(0., 0.), (4200., 0.), (4200., 3200.), (0., 3200.)]
+        ends = [pipe_end(1, 120., 1400., 500., 200.), pipe_end(2, 210., 1700., 700., -400.)]
+        settings = dict(offset_mm=200., spacing_mm=200., max_turns=100,
+                        max_length_m=100., clockwise=False)
+        baseline = None
+        for angle in (0, 17, 91, 233):
+            c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            def vector(p):
+                return (c*p[0]-s*p[1], s*p[0]+c*p[1])
+            def point(p):
+                x, y = vector(p)
+                return (x+32000, y-18000)
+            world = [point(p) for p in polygon]
+            frame = SpiralFrame(world)
+            local = [frame.point(p) for p in world]
+            candidates = [frame.end(dict(e, point=point(e['point']),
+                                        direction_vector=vector(e['direction_vector']))) for e in ends]
+            inputs = prepare_spiral_ends(spiral_inlets(candidates, local), local)
+            right, left, normal, separation = classify_open_ends(inputs)
+            route, starts = calculate_spiral(local, right['point'], left['point'], normal, settings, 2.54)
+            self.assertTrue(route['join']['connected'])
+            paths = [route['branches'][side]['vertices'] for side in ('right', 'left')]
+            if baseline is None:
+                baseline = paths
+            else:
+                for actual, expected in zip(paths, baseline):
+                    self.assertEqual(len(expected), len(actual))
+                    for a, b in zip(actual, expected):
+                        self.assertLess(math.hypot(a[0]-b[0], a[1]-b[1]), .001)

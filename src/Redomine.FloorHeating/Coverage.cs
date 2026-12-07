@@ -158,12 +158,16 @@ namespace Redomine.FloorHeating
                     visible[1] += normal.Right * shift;
                 b.SetPath(visible);
             }
-            var log = diagnostics ? new List<SpiralEvent>(c.Log) : null;
+            var log = diagnostics ? c.Log.Where(e => e.Action != "length_limit_reached").ToList() : null;
             AlignOffsetCorners(p, c.Join.Bridge, final: true, tipsOnly: false, log: log);
             if (!Clear(p.Right.Vertices, p.Left.Vertices, c.Join.Bridge, true) || Max(p.Right.Turns, p.Left.Turns) > maxTurns)
                 return null;
             double total = Length(p, c.Join);
             bool clipped = total > maximumLength + Tol;
+            // A closed candidate may already have been shortened to fit the
+            // budget by boundary recovery. Reaching the cap is diagnostic
+            // even when there is no visible prefix to clip here.
+            bool lengthLimitHit = total >= maximumLength - Tol;
             var rv = p.Right.Vertices;
             var lv = p.Left.Vertices;
             if (clipped)
@@ -202,9 +206,9 @@ namespace Redomine.FloorHeating
             var bridge = clipped ? null : c.Join.Bridge;
             if (diagnostics)
             {
-                if (clipped)
+                if (lengthLimitHit)
                     log.Add(new SpiralEvent { Action = "length_limit_reached" });
-                else
+                if (!clipped)
                     AddAbandoned(log, p, bridge);
             }
             var area = Coverage(rv, lv, bridge);
@@ -229,7 +233,7 @@ namespace Redomine.FloorHeating
                 LengthMm = Length(p, clipped ? null : c.Join),
                 FullLengthMm = total,
                 Rollback = diagnostics && !clipped ? c.Log.LastOrDefault(e => e.Recovery != null)?.Recovery : null,
-                LengthLimitHit = clipped,
+                LengthLimitHit = lengthLimitHit,
                 Coverage = area,
                 Journal = log
             };

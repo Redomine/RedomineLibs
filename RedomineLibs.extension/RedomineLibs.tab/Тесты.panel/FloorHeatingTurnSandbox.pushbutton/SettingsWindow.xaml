@@ -1,7 +1,7 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Тёплый пол: настройки построения"
-        Width="420" Height="440" MinWidth="390" ResizeMode="NoResize"
+        Width="420" Height="400" MinWidth="390" ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#FFF8FAFA" FontFamily="Segoe UI" FontSize="13">
     <Window.Resources>
@@ -33,14 +33,6 @@
                 <ComboBoxItem Content="Змейка - Слева направо" />
                 <ComboBoxItem Content="Змейка - Справа налево" />
             </ComboBox>
-            <Grid Margin="0,0,0,12">
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="110" />
-                </Grid.ColumnDefinitions>
-                <TextBlock Text="Поворотов для каждой трубы" VerticalAlignment="Center" />
-                <TextBox x:Name="turns_text" Grid.Column="1" />
-            </Grid>
             <Grid Margin="0,0,0,12">
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*" />

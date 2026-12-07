@@ -86,20 +86,19 @@ def _entry_faces(polygon):
 
 def _pipe_entry(end, faces, polygon):
     point, vector = end["point"], end["direction_vector"]
-    try:
-        direction = _axis(vector)
-    except ValueError:
+    length = (vector[0] ** 2 + vector[1] ** 2) ** 0.5
+    if length <= TOLERANCE:
         return None, False
     face = None
     for i, (axis, inward, position, lo, hi) in enumerate(faces):
-        if not direction[axis]:
+        if abs(vector[axis]) <= TOLERANCE:
             continue
-        depth = (point[axis] - position) * direction[axis]
-        if depth < -TOLERANCE or depth > abs(vector[axis]) + TOLERANCE:
+        fraction = (point[axis] - position) / vector[axis]
+        if fraction < -TOLERANCE / length or fraction > 1 + TOLERANCE / length:
             continue
-        cross = point[1-axis] - vector[1-axis] * depth / abs(vector[axis])
+        cross = point[1-axis] - vector[1-axis] * fraction
         if lo - TOLERANCE <= cross <= hi + TOLERANCE:
-            if face is not None or direction[axis] != inward:
+            if face is not None or vector[axis] * inward <= 0:
                 return None, False  # transit through another arm, or an end on an exit face
             face = i
     if face is not None:
@@ -117,7 +116,7 @@ def spiral_inlets(ends, polygon, selected_ids=()):
     if len(set(end["pipe_id"] for end in selected)) >= 2:
         ends = selected
         if len(ends) == 2:
-            classify_open_ends(ends)
+            prepare_spiral_ends(ends, polygon)
             return ends
     faces = _entry_faces(polygon)
     by_face = {}
@@ -155,10 +154,36 @@ def spiral_inlets(ends, polygon, selected_ids=()):
     local = [end for group in by_face.values() for end in group] + internal
     for pair in (local, internal):
         if len(pair) == 2 and pair[0]["pipe_id"] != pair[1]["pipe_id"]:
-            classify_open_ends(pair)
+            prepare_spiral_ends(pair, polygon)
             return pair
     raise ValueError(u"Не найдена однозначная пара свободных подводов. "
                      u"Для явного выбора выделите область и две трубы перед запуском.")
+
+
+def prepare_spiral_ends(ends, polygon):
+    """Use wall intersections and inward wall normals, independent of pipe angle."""
+    faces = _entry_faces(polygon)
+    result = []
+    for end in ends:
+        face, internal = _pipe_entry(end, faces, polygon)
+        item = dict(end)
+        item["source_point"] = end["point"]
+        item["source_direction_vector"] = end["direction_vector"]
+        if face is not None:
+            axis, inward, position, lo, hi = faces[face]
+            point, vector = end["point"], end["direction_vector"]
+            fraction = (point[axis] - position) / vector[axis]
+            entry = [point[i] - vector[i] * fraction for i in (0, 1)]
+            entry[axis] = position
+            item["point"] = tuple(entry)
+            normal = [0.0, 0.0]
+            normal[axis] = float(inward)
+            item["direction_vector"] = tuple(normal)
+        elif not internal:
+            raise ValueError(u"Подвод должен входить через одну сторону области без транзита через другие части.")
+        result.append(item)
+    classify_open_ends(result)
+    return result
 
 
 def _append_branch_segment(branch, target):

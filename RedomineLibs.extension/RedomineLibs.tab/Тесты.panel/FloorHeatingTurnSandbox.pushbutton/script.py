@@ -60,9 +60,8 @@ class SettingsWindow(forms.WPFWindow):
                     getattr(self.config, "clockwise", False)) else
                     "spiral_contour_counterclockwise")
         self.route_mode_combo.SelectedIndex = ROUTE_MODES.index(saved_mode)
-        self.turns_text.Text = str(getattr(self.config, "max_turns", 100))
         self.max_length_text.Text = str(getattr(self.config, "max_length_m", 100))
-        self.offset_text.Text = str(getattr(self.config, "offset_mm", 200))
+        self.offset_text.Text = str(getattr(self.config, "offset_mm", 0))
         self.spacing_text.Text = str(getattr(self.config, "spacing_mm", 150))
         self.blue_lines_check.IsChecked = _saved_bool(
             getattr(self.config, "show_abandoned", False))
@@ -71,9 +70,6 @@ class SettingsWindow(forms.WPFWindow):
 
     def run_click(self, sender, args):
         try:
-            max_turns = int(self.turns_text.Text.strip())
-            if max_turns < 0:
-                raise ValueError("Число поворотов не может быть отрицательным")
             offset = float(self.offset_text.Text.strip().replace(",", "."))
             spacing = float(self.spacing_text.Text.strip().replace(",", "."))
             max_length_m = float(self.max_length_text.Text.strip().replace(",", "."))
@@ -83,10 +79,14 @@ class SettingsWindow(forms.WPFWindow):
                     offset < 0 or spacing <= 0 or max_length_m <= 0):
                 raise ValueError("Отступ должен быть неотрицательным, шаг и длина — больше нуля")
         except (TypeError, ValueError) as error:
-            forms.alert("Проверьте повороты, длину, отступ и шаг: {0}".format(error),
+            forms.alert("Проверьте длину, отступ и шаг: {0}".format(error),
                         title="Тёплый пол: настройки")
             return
         mode = ROUTE_MODES[self.route_mode_combo.SelectedIndex]
+        from spiral_pipes import MIN_PIPE_MM
+        # A physical segment cannot be shorter than MIN_PIPE_MM. This bound
+        # keeps the solver contract without imposing a separate turn limit.
+        max_turns = int(math.ceil(max_length_m * 1000.0 / MIN_PIPE_MM))
         settings = {"max_turns": max_turns,
                     "max_length_m": max_length_m,
                     "route_mode": mode,
@@ -197,7 +197,7 @@ def _free_end_candidates(document, view, view_only=False):
     return result
 
 
-def _free_ends(document, view, polygon, cache=None, spiral=False):
+def _free_ends(document, view, polygon, cache=None, spiral=False, frame=None):
     # Snapshot the original inputs once. A later region must not see newly placed pipes.
     if cache is None:
         candidates = _free_end_candidates(document, view, spiral)
@@ -208,6 +208,8 @@ def _free_ends(document, view, polygon, cache=None, spiral=False):
         candidates = cache[key]
     result = []
     for end in candidates:
+        if frame is not None:
+            end = frame.end(end)
         if _inside(end["point"], polygon):
             if end["direction_vector"] is None:
                 if spiral:
@@ -249,7 +251,9 @@ def _model_edit(transaction):
 
 def _draw(document, view, branches, join, abandoned_segments,
           abandoned_events, first_side, spacing_mm, min_segment_mm,
-          show_abandoned, pipe_ends=None, region_id=None, max_length_m=None):
+          show_abandoned, pipe_ends=None, region_id=None, max_length_m=None, frame=None):
+    def lift(point, elevation=None):
+        return _world(frame.restore(point) if frame else point, view, elevation)
     checkpoint()
     ids = {"right": [], "left": [], "bridge": [],
            "abandoned": [], "abandoned_arrows": []}
@@ -272,21 +276,21 @@ def _draw(document, view, branches, join, abandoned_segments,
         if pipe_ends is None and region_id is not None:
             from diagnostic_routes import replace_diagnostic_lines
             ids["replaced"] = replace_diagnostic_lines(
-                document, view, region_id, lambda p: _world(p, view))
+                document, view, region_id, lambda p: lift(p))
         if show_abandoned:
             for (first, second), event in zip(abandoned_segments,
                                               abandoned_events):
                 checkpoint()
                 test_override = overrides[event["branch"]][1]
-                line = DB.Line.CreateBound(_world(first, view), _world(second, view))
+                line = DB.Line.CreateBound(lift(first), lift(second))
                 detail = document.Create.NewDetailCurve(view, line)
                 view.SetElementOverrides(detail.Id, test_override)
                 ids["abandoned"].append(detail.Id.GetIdValue())
                 arrow_ids = []
                 for wing_start, tip in arrowhead_segments(
                         first, second, spacing_mm, min_segment_mm):
-                    wing = DB.Line.CreateBound(_world(wing_start, view),
-                                               _world(tip, view))
+                    wing = DB.Line.CreateBound(lift(wing_start),
+                                               lift(tip))
                     arrow = document.Create.NewDetailCurve(view, wing)
                     view.SetElementOverrides(arrow.Id, test_override)
                     arrow_ids.append(arrow.Id.GetIdValue())
@@ -294,7 +298,7 @@ def _draw(document, view, branches, join, abandoned_segments,
         if pipe_ends is not None:
             from spiral_pipes import build_pipes
             pipe_ids, fitting_ids = build_pipes(document, region_id, branches, join, pipe_ends, first_side,
-                                                lambda point, z: _world(point, view, z), max_length_m)
+                                                lambda point, z: lift(point, z), max_length_m)
         else:
             for side in ("right", "left"):
                 vertices = branches[side]["vertices"]
@@ -302,13 +306,13 @@ def _draw(document, view, branches, join, abandoned_segments,
                     checkpoint()
                     if abs(first[0] - second[0]) <= 0.001 and abs(first[1] - second[1]) <= 0.001:
                         continue
-                    line = DB.Line.CreateBound(_world(first, view), _world(second, view))
+                    line = DB.Line.CreateBound(lift(first), lift(second))
                     detail = document.Create.NewDetailCurve(view, line)
                     view.SetElementOverrides(detail.Id, overrides[side][0])
                     ids[side].append(detail.Id.GetIdValue())
             if join["connected"] and join["bridge"] is not None:
                 first, second = join["bridge"]
-                line = DB.Line.CreateBound(_world(first, view), _world(second, view))
+                line = DB.Line.CreateBound(lift(first), lift(second))
                 detail = document.Create.NewDetailCurve(view, line)
                 view.SetElementOverrides(detail.Id, overrides[first_side][0])
                 ids["bridge"].append(detail.Id.GetIdValue())
@@ -324,7 +328,17 @@ def _build_region(document, view, region, selection_method, settings, run_id,
     clockwise = settings["clockwise"]
     limit = settings["max_turns"]
     polygon = _polygon(region, view)
-    ends = _free_ends(document, view, polygon, input_cache, settings["algorithm"] == "spiral")
+    frame = None
+    if settings["algorithm"] == "spiral":
+        from spiral_frame import SpiralFrame
+        frame = SpiralFrame(polygon)
+        polygon = [frame.point(p) for p in polygon]
+        journal.data["coordinate_frame"] = frame.describe()
+        journal.data["polygon"] = polygon
+    ends = _free_ends(document, view, polygon, input_cache, settings["algorithm"] == "spiral", frame)
+    if frame is not None:
+        from floor_heating_pair import prepare_spiral_ends
+        ends = prepare_spiral_ends(ends, polygon)
     if len(ends) != 2:
         raise ValueError("В области требуется ровно два свободных конца труб; найдено: {0}".format(len(ends)))
     right_end, left_end, direction, separation = classify_open_ends(ends)
@@ -406,6 +420,10 @@ def _build_region(document, view, region, selection_method, settings, run_id,
             "route": route, "line_ids": {"right": [], "left": [],
                                            "bridge": [], "abandoned": [],
                                            "abandoned_arrows": []}}
+    if frame is not None:
+        data["coordinate_frame"] = frame.describe()
+        data["source_ends"] = [{"pipe_id": end["pipe_id"], "point": end["source_point"],
+                                "direction_vector": end["source_direction_vector"]} for end in ends]
     data["route_profile"] = route_profile.report()
     if pipe_ends is not None:
         data["pipe_ids"] = {"right": [], "left": [], "bridge": []}
@@ -421,7 +439,7 @@ def _build_region(document, view, region, selection_method, settings, run_id,
     draw_started = time.time()
     lines, pipes, fittings = _draw(document, view, route["branches"], route["join"], route["abandoned_segments"],
                                    test_events, first_side, settings["spacing_mm"], minimum_curve_mm,
-                                   settings["show_abandoned"], pipe_ends, region.Id, settings["max_length_m"])
+                                   settings["show_abandoned"], pipe_ends, region.Id, settings["max_length_m"], frame)
     data["line_ids"] = lines
     if pipe_ends is not None:
         data["pipe_ids"], data["fitting_ids"] = pipes, fittings
@@ -500,9 +518,18 @@ def main():
             lines.append(u"Поиск остановлен по времени: {0}.".format(
                 u", ".join(str(value) for value in timed_out)))
         if limited:
-            message = (u"Достигнут предел длины. Построение труб пропущено в областях {0}."
-                       if settings["algorithm"] == "spiral" else u"Предел длины достигнут: {0}.")
-            lines.append(message.format(u", ".join(str(value) for value in limited)))
+            lines.append(u"Достигнут предел длины {0:g} м. Области: {1}.".format(
+                settings["max_length_m"], u", ".join(str(value) for value in limited)))
+            if settings["algorithm"] == "spiral":
+                built = [value for value in limited if value in successes]
+                skipped = [value for value in limited if value not in successes]
+                if built:
+                    lines.append(u"Замкнутые контуры построены с ограничением длины: {0}. "
+                                 u"Часть области может остаться незаполненной.".format(
+                                     u", ".join(str(value) for value in built)))
+                if skipped:
+                    lines.append(u"Замыкание в пределах длины не найдено; трубы не построены: {0}.".format(
+                        u", ".join(str(value) for value in skipped)))
         for identifier, error in failures:
             lines.append(u"Область {0}: {1}".format(identifier, error))
         for identifier, error in journal_errors:

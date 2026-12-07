@@ -145,12 +145,35 @@ namespace Redomine.FloorHeating.Tests
         }
 
         [Fact]
+        public void ClosedCircuitAtTheLengthCapIsReportedWithoutClipping()
+        {
+            var request = Room();
+            var unrestricted = SpiralSolver.Calculate(request);
+            Assert.True(unrestricted.Connected);
+            Assert.False(unrestricted.LengthLimitHit);
+            request.MaximumLengthMm = unrestricted.LengthMm;
+            var result = SpiralSolver.Calculate(request);
+            Assert.True(result.Connected);
+            Assert.True(Search.EndsMeet(result.Right.Last(), result.Left.Last(), result.Bridge));
+            Assert.True(result.LengthLimitHit);
+            Assert.Equal(request.MaximumLengthMm, result.LengthMm, 6);
+            Assert.Single(result.Journal, e => e.Action == "length_limit_reached");
+
+            request.MaximumLengthMm = unrestricted.LengthMm + 1000;
+            var withSpare = SpiralSolver.Calculate(request);
+            Assert.True(withSpare.Connected);
+            Assert.False(withSpare.LengthLimitHit);
+            Assert.DoesNotContain(withSpare.Journal, e => e.Action == "length_limit_reached");
+        }
+
+        [Fact]
         public void LengthCapProducesOnlyThePairedVisiblePrefix()
         {
             var request = Room();
             request.MaximumLengthMm = 450;
             var result = SpiralSolver.Calculate(request);
             Assert.True(result.LengthLimitHit);
+            Assert.Single(result.Journal, e => e.Action == "length_limit_reached");
             Assert.False(result.Connected);
             Assert.Null(result.Bridge);
             Assert.Null(result.Rollback);
