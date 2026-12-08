@@ -1,7 +1,7 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Title="Тёплый пол: настройки построения"
-        Width="420" Height="400" MinWidth="390" ResizeMode="NoResize"
+        Width="420" Height="430" MinWidth="390" ResizeMode="NoResize"
         WindowStartupLocation="CenterScreen" ShowInTaskbar="False"
         Background="#FFF8FAFA" FontFamily="Segoe UI" FontSize="13">
     <Window.Resources>
@@ -25,13 +25,19 @@
             <TextBlock FontWeight="SemiBold" FontSize="16"
                        Text="Параметры построения" Margin="0,0,0,12" />
             <TextBlock Text="Алгоритм и направление" FontWeight="SemiBold" />
-            <ComboBox x:Name="route_mode_combo" Height="28" Margin="0,5,0,12">
+            <ComboBox x:Name="route_mode_combo" Height="28" Margin="0,5,0,12"
+                      SelectionChanged="route_mode_changed">
                 <ComboBoxItem Content="Улитка - По часовой" />
                 <ComboBoxItem Content="Улитка - Против часовой" />
                 <ComboBoxItem Content="Двойная змейка - Слева направо" />
                 <ComboBoxItem Content="Двойная змейка - Справа налево" />
                 <ComboBoxItem Content="Змейка - Слева направо" />
                 <ComboBoxItem Content="Змейка - Справа налево" />
+            </ComboBox>
+            <ComboBox x:Name="void_fill_combo" Height="28" Margin="0,0,0,12" IsEnabled="False">
+                <ComboBoxItem Content="Игнорировать" />
+                <ComboBoxItem Content="Заполнять все пустоты змейкой" />
+                <ComboBoxItem Content="Заполнять центральную пустоту змейкой" />
             </ComboBox>
             <Grid Margin="0,0,0,12">
                 <Grid.ColumnDefinitions>

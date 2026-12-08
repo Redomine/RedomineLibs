@@ -17,6 +17,8 @@ namespace Redomine.FloorHeating
         private readonly double spacing, offset, minimum, maximumLength;
         private readonly int first, second, maxTurns, maxRounds;
         private readonly bool clockwise;
+        private readonly bool fillCenterWithSerpentine;
+        private readonly bool centralVoidOnly;
         private readonly Point2 normal, rightStart, leftStart;
         private static string SideName(int side) => side == 0 ? "right" : "left";
         private static string TurnName(Turn turn) => turn == Turn.Forward ? "forward" : turn == Turn.Left ? "left" : "right";
@@ -33,6 +35,11 @@ namespace Redomine.FloorHeating
             offset = input.OffsetMm;
             minimum = input.MinimumSegmentMm;
             clockwise = input.Clockwise;
+            var fillMode = input.VoidFillMode ?? (input.FillCenterWithSerpentine ? "all" : "ignore");
+            if (fillMode != "ignore" && fillMode != "all" && fillMode != "central")
+                throw new System.ArgumentException("invalid_void_fill_mode");
+            fillCenterWithSerpentine = fillMode != "ignore";
+            centralVoidOnly = fillMode == "central";
             first = clockwise ? 1 : 0;
             second = 1 - first;
             maxTurns = input.MaximumTurns;

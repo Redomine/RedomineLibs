@@ -52,6 +52,11 @@ def make_request(types, doc):
     r.MinimumSegmentMm, r.MaximumTurns = header["min_segment_mm"], header["max_turns"]
     r.MaximumLengthMm = 1000 * settings["max_length_m"]
     r.Clockwise = header["clockwise"]
+    if hasattr(r, 'FillCenterWithSerpentine'):
+        r.FillCenterWithSerpentine = settings.get('fill_center_serpentine', False)
+    if hasattr(r, 'VoidFillMode'):
+        r.VoidFillMode = settings.get('void_fill_mode', 'all' if settings.get(
+            'fill_center_serpentine', False) else 'ignore')
     return r
 
 

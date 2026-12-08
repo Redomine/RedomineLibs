@@ -84,6 +84,8 @@ namespace Redomine.FloorHeating
         {
             get; set;
         }
+        public bool FillCenterWithSerpentine { get; set; }
+        public string VoidFillMode { get; set; }
         public double OffsetMm { get; set; } = 200;
         public double SpacingMm { get; set; } = 150;
         public double MinimumSegmentMm { get; set; } = 1;
@@ -272,6 +274,8 @@ namespace Redomine.FloorHeating
             return copy;
         }
         internal Point2[] OldPath, NewPath;
+        public Point2[] PreviousPath => OldPath;
+        public Point2[] RefinedPath => NewPath;
     }
 
     public sealed class SpiralRoute

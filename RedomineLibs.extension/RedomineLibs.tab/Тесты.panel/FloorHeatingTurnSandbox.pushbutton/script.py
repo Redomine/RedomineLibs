@@ -20,6 +20,7 @@ from pyrevit import DB, forms, script
 
 MM_PER_FOOT = 304.8
 SETTINGS_SECTION = "FloorHeatingTurnSandbox"
+VOID_FILL_MODES = ("ignore", "all", "central")
 ROUTE_MODES = ("spiral_contour_clockwise", "spiral_contour_counterclockwise",
                "serpentine_left_to_right", "serpentine_right_to_left",
                "single_serpentine_left_to_right", "single_serpentine_right_to_left")
@@ -67,6 +68,18 @@ class SettingsWindow(forms.WPFWindow):
             getattr(self.config, "show_abandoned", False))
         self.save_journal_check.IsChecked = _saved_bool(
             getattr(self.config, "save_journal", True))
+        saved_fill = getattr(self.config, "void_fill_mode", None)
+        if saved_fill not in VOID_FILL_MODES:
+            saved_fill = ("all" if _saved_bool(getattr(
+                self.config, "fill_center_serpentine", False)) else "ignore")
+        self.void_fill_combo.SelectedIndex = VOID_FILL_MODES.index(saved_fill)
+        self.route_mode_changed(None, None)
+
+    def route_mode_changed(self, sender, args):
+        # SelectionChanged can fire while XAML is still being loaded.
+        check = getattr(self, "void_fill_combo", None)
+        if check is not None:
+            check.IsEnabled = self.route_mode_combo.SelectedIndex in (0, 1)
 
     def run_click(self, sender, args):
         try:
@@ -96,6 +109,7 @@ class SettingsWindow(forms.WPFWindow):
                     "offset_mm": offset,
                     "spacing_mm": spacing,
                     "clockwise": mode == "spiral_contour_clockwise",
+                    "void_fill_mode": VOID_FILL_MODES[self.void_fill_combo.SelectedIndex],
                     "show_abandoned": bool(self.blue_lines_check.IsChecked),
                     "save_journal": bool(self.save_journal_check.IsChecked)}
         for key, value in settings.items():

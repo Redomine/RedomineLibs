@@ -208,6 +208,11 @@ namespace Redomine.FloorHeating
             foreach (var a in attempts)
                 a.Selected = a.Policy == best.Policy;
             best.Attempts = attempts;
+            if (fillCenterWithSerpentine && best.Connected)
+            {
+                try { FillCenter(best); }
+                catch (SearchExpired) { best.TimeLimitHit = true; }
+            }
             return best;
         }
         private bool PairedHeading(SpiralRoute route)

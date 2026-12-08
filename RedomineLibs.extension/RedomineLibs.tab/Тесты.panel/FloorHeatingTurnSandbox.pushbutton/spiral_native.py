@@ -95,6 +95,8 @@ def calculate_spiral(polygon, right_inlet, left_inlet, normal, settings, minimum
     request.MaximumTurns, request.MinimumSegmentMm = settings["max_turns"], minimum
     request.MaximumLengthMm = settings["max_length_m"] * 1000.0
     request.Clockwise = settings["clockwise"]
+    request.VoidFillMode = settings.get("void_fill_mode", "all" if settings.get(
+        "fill_center_serpentine", False) else "ignore")
     callback = Action[String, Int32](progress) if progress is not None else None
     result = solver.Calculate(request, callback, Action(checkpoint) if progress is not None else None)
     starts = {"right": _point(result.RightStart), "left": _point(result.LeftStart)}
@@ -111,6 +113,12 @@ def calculate_spiral(polygon, right_inlet, left_inlet, normal, settings, minimum
             item["round"] = event.Round
         if event.Recovery is not None:
             item.update(_recovery(event.Recovery))
+        elif event.Action in ("center_serpentine_not_added", "void_serpentine_finished"):
+            item["reason"] = event.Choice
+        elif event.Action == "center_serpentine_filled":
+            item["selection_reason"] = event.Choice
+            item.update(old_path=[_point(p) for p in event.PreviousPath],
+                        new_path=[_point(p) for p in event.RefinedPath])
         elif event.Action.endswith(("offset_corner_straightened", "offset_run_straightened")):
             item.update(at=_point(event.Origin), removed_segment=_segment(event.Segment))
         elif event.Action.endswith("direction_probe"):
