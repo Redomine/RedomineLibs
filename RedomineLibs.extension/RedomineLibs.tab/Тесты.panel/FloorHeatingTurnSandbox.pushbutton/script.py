@@ -394,7 +394,7 @@ def _build_region(document, view, region, selection_method, settings, run_id,
         else:
             from spiral_native import calculate_spiral
             def spiral_progress(policy, index):
-                report_stage(u"Расчёт улитки, вариант {0}/3".format(index), MODEL_START * (index - 1) / 3.0)
+                report_stage(u"Расчёт улитки, вариант {0}/4".format(index), MODEL_START * (index - 1) / 4.0)
             with timing_scope("spiral_csharp"):
                 route, starts = calculate_spiral(polygon, right_end["point"], left_end["point"],
                                                  direction, settings, minimum_curve_mm, spiral_progress)

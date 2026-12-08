@@ -44,6 +44,7 @@ namespace Redomine.FloorHeating
         private Candidate alternateRecovery;
         private SpiralRoute alternatePreview;
         private bool guardHeading;
+        private bool followReflexBoundary;
         private sealed class SearchExpired : Exception
         {
         }
@@ -135,10 +136,11 @@ namespace Redomine.FloorHeating
             SpiralRoute best = null;
             var attempts = new List<VariantResult>();
             bool timedOut = false;
-            var policies = new[] { "contour_progress", "heading_priority", "inner_support" };
+            var policies = new[] { "contour_progress", "heading_priority", "inner_support", "reflex_boundary" };
             for (int index = 0; index < policies.Length; index++)
             {
                 metrics = new VariantResult { Policy = policies[index] };
+                followReflexBoundary = index == 3;
                 attempts.Add(metrics);
                 guardHeading = index == 1 && best?.Connected == true;
                 alternateRecovery = null;
@@ -149,7 +151,7 @@ namespace Redomine.FloorHeating
                 {
                     Poll(true);
                     progress?.Invoke(metrics.Policy, index + 1);
-                    var candidate = Build(index != 1, index == 2);
+                    var candidate = Build(index != 1, index >= 2);
                     var primary = candidate?.Join == null ? null : Display(FinalizeCandidate(candidate));
                     var result = ConsiderFinish(null, primary);
                     if (alternateRecovery != null)

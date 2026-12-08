@@ -26,6 +26,52 @@ namespace Redomine.FloorHeating.Tests
                 SpiralSolver.Calculate(Room(), null, () => throw new OperationCanceledException()));
         }
 
+        [Theory]
+        [InlineData(180, 3.0, false, false)]
+        [InlineData(260, 2.5, true, false)]
+        [InlineData(210, 4.0, false, true)]
+        [InlineData(160, 3.5, true, true)]
+        public void PairedSpiralRoundsAShallowReflexStepWithoutSerpentine(
+            double step, double ledge, bool mirrored, bool rotated)
+        {
+            Point2 Transform(Point2 p)
+            {
+                if (mirrored) p = P(-p.X, p.Y);
+                if (rotated) p = P(-p.Y, p.X);
+                return p + P(12000, -8000);
+            }
+            Point2 Grid(double x, double y) => Transform(P(x * step, y * step));
+            var normal = Transform(P(1, 0)) - Transform(P(0, 0));
+            var request = new SpiralRequest
+            {
+                Polygon = new[] { Grid(0, 0), Grid(22, 0), Grid(22, -17), Grid(10, -17),
+                    Grid(10, -17 + ledge), Grid(0, -17 + ledge) },
+                RightStart = Grid(0, mirrored ? -.6 : -1.6),
+                LeftStart = Grid(0, mirrored ? -1.6 : -.6),
+                EntryDirection = normal, Clockwise = !mirrored,
+                OffsetMm = .6 * step, SpacingMm = step, MinimumSegmentMm = 2.54,
+                MaximumLengthMm = 200000, VoidFillMode = "ignore"
+            };
+            var route = SpiralSolver.Calculate(request);
+            Assert.True(route.Connected);
+            Assert.False(route.LengthLimitHit);
+            Assert.DoesNotContain(route.Journal, e => e.Action.Contains("serpentine"));
+            var outer = request.Clockwise ? route.Left : route.Right;
+            // Both the reflex corner and the next wall must be visited, rather
+            // than closing a small spiral on just one side of the ledge.
+            var reflex = Grid(10.6, -17 + ledge + .6);
+            var nextCorner = Grid(.6, -17 + ledge + .6);
+            Assert.Contains(outer, p => p.Near(reflex));
+            Assert.Contains(outer, p => p.Near(nextCorner));
+            foreach (var branch in new[] { route.Right, route.Left })
+            {
+                Assert.Contains(Geometry.Segments(branch), s =>
+                    Geometry.Clearance(s, new Segment2(Grid(2, -8), Grid(7, -8))) <= 2 * step + Geometry.Tol);
+                Assert.All(Geometry.Segments(branch).Skip(1), s => Assert.True(Geometry.SegmentInside(s, route.Contour)));
+            }
+            Assert.True(route.Coverage.Ratio > .8);
+        }
+
         [Fact]
         public void ClosureRequiresEndpointsOrMatchingBridgeInEitherOrder()
         {

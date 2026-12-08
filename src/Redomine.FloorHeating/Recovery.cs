@@ -56,6 +56,22 @@ namespace Redomine.FloorHeating
         {
             var leader = p[first];
             var partner = Obstacles(p[second]);
+            // The outer branch has a definite continuation at a contour
+            // vertex. Reserving the opposite turn as well can seal a reflex
+            // corner before the follower has passed it.
+            int wall = leader.Guided ? OutgoingEdge(leader.Tip) : -1;
+            if (followReflexBoundary && wall >= 0 && leader.Tip.Near(edges[wall].Start) &&
+                reflexEdges.Contains((wall + edges.Length - 1) % edges.Length))
+            {
+                var ray = Probe(leader.Tip, tangents[wall], leader.Segments, partner);
+                if (CanTravel(ray))
+                {
+                    var fixedObstacles = Obstacles(leader);
+                    AddReservation(fixedObstacles, new Segment2(leader.Tip,
+                        leader.Tip + tangents[wall] * Min(spacing, ray.Available)));
+                    return fixedObstacles;
+                }
+            }
             var reserve = Reservation(leader, partner);
             var obstacles = Obstacles(leader);
             AddReservation(obstacles, reserve);

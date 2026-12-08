@@ -6,7 +6,7 @@ from route_timing import timing_scope
 _callback = None
 _status = None
 REFRESH_SECONDS = 0.2
-# Three solver variants followed by one modelling stage per region.
+# Route search takes three quarters of progress; modelling takes the rest.
 MODEL_START = 3.0 / 4.0
 
 

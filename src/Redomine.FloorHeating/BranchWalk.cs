@@ -121,7 +121,7 @@ namespace Redomine.FloorHeating
             var point = b.Tip;
             var choices = Directions(b);
             int wall = -1;
-            if (offset == 0 && b.Side == first && b.Guided)
+            if ((offset == 0 || followReflexBoundary) && b.Side == first && b.Guided)
             {
                 wall = OutgoingEdge(point);
                 if (wall >= 0)
