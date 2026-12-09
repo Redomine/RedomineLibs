@@ -1,6 +1,15 @@
 #! /usr/bin/env python
 # -*- coding: utf-8 -*-
 
+# Приоритет сверху вниз: используется первое точное совпадение имени РН в модели.
+# Эти наборы не создаются автоматически. Списки для уровней и осей независимы.
+LEVEL_WORKSET_NAMES = [
+    u"00_Общие уровни и сетки",
+]
+GRID_WORKSET_NAMES = [
+    u"00_Общие уровни и сетки",
+]
+
 import clr
 clr.AddReference("RevitAPI")
 clr.AddReference("RevitAPIUI")
@@ -39,6 +48,7 @@ view = doc.ActiveView
 
 LINK_WORKSET_MARKER = u"Связи"
 CHOICE_WINDOW_XAML = os.path.join(os.path.dirname(__file__), "WorksetChoiceWindow.xaml")
+CREATE_WINDOW_XAML = os.path.join(os.path.dirname(__file__), "WorksetCreationWindow.xaml")
 WorksetChoice = namedtuple("WorksetChoice", "file_name sections candidates links")
 SECTION_ALIASES = {
     u"КООРД": (u"KOORD", u"КООРД"),
@@ -206,6 +216,32 @@ class WorksetChoiceWindow(forms.WPFWindow):
             yield choice, choice.candidates[index - 1] if index > 0 else None
 
 
+class WorksetCreationWindow(forms.WPFWindow):
+    def __init__(self, planned_worksets):
+        forms.WPFWindow.__init__(self, CREATE_WINDOW_XAML)
+        self.summary.Text = u"Создать рабочие наборы АР ({}) для следующих связей?".format(
+            len(planned_worksets))
+        for name, links in sorted(planned_worksets.items()):
+            heading = TextBlock()
+            heading.Text = name
+            heading.FontWeight = System.Windows.FontWeights.Bold
+            heading.TextWrapping = TextWrapping.Wrap
+            heading.Margin = Thickness(0, 8, 0, 4)
+            self.creation_rows.Children.Add(heading)
+
+            for link in sorted(links, key=lambda item: item.Name.lower()):
+                label = TextBlock()
+                label.Text = link.Name
+                label.TextWrapping = TextWrapping.Wrap
+                label.Margin = Thickness(16, 0, 0, 4)
+                self.creation_rows.Children.Add(label)
+
+        self.create_button.Click += self.confirm
+
+    def confirm(self, sender, args):
+        self.DialogResult = True
+
+
 def record_unmatched(unmatched, sections, link, workset_table, candidates=()):
     link_workset = workset_table.GetWorkset(link.WorksetId)
     workset_name = link_workset.Name if link_workset else u"не определён"
@@ -258,13 +294,101 @@ def show_workset_report(link_count, matched_count, unmatched, link_worksets):
             print u"В модели нет рабочих наборов с маркером «{}».".format(LINK_WORKSET_MARKER)
 
 
+def get_priority_workset(names, worksets_by_name):
+    for name in names:
+        if name in worksets_by_name:
+            return worksets_by_name[name]
+    return None
+
+
+def plan_datum_worksets(report, user_worksets):
+    worksets_by_name = {ws.Name: ws for ws in user_worksets}
+    assignments = []
+    summaries = []
+    for label, element_class, names in (
+            (u"Уровни", Level, LEVEL_WORKSET_NAMES),
+            (u"Оси", Grid, GRID_WORKSET_NAMES)):
+        workset = get_priority_workset(names, worksets_by_name)
+        if workset is None:
+            summaries.append(u"{}: подходящий РН не найден. Приоритеты: {}. Изменений нет.".format(
+                label, u"; ".join(names) if names else u"список пуст"))
+            continue
+
+        elements = FilteredElementCollector(doc).OfClass(element_class).WhereElementIsNotElementType()
+        total = already = skipped = planned = 0
+        for element in elements:
+            total += 1
+            if element.WorksetId == workset.Id:
+                already += 1
+                continue
+            if report.is_element_edited(element):
+                skipped += 1
+                continue
+            param = element.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
+            if param is None or param.IsReadOnly:
+                skipped += 1
+                continue
+            assignments.append((param, workset))
+            planned += 1
+        summaries.append(
+            u"{}: РН «{}» | Всего: {} | Назначено: {} | Уже в РН: {} | Пропущено: {}".format(
+                label, workset.Name, total, planned, already, skipped))
+    return assignments, summaries
+
+
+def confirm_pin_datums(report):
+    elements = []
+    for element_class in (Level, Grid):
+        elements.extend(FilteredElementCollector(doc).OfClass(element_class)
+                        .WhereElementIsNotElementType().ToElements())
+    if not elements:
+        return
+    if not forms.alert(
+            u"Закрепить (заблокировать) все оси и уровни в текущей модели?\n"
+            u"Будут обработаны все экземпляры, независимо от результата назначения РН.",
+            title=u"Закрепление осей и уровней", yes=True, no=True):
+        return
+
+    pinned = already = skipped = 0
+    failures = []
+    with revit.Transaction(u"BIM: Закрепление осей и уровней") as transaction:
+        for element in elements:
+            if element.Pinned:
+                already += 1
+                continue
+            if report.is_element_edited(element):
+                skipped += 1
+                continue
+            try:
+                element.Pinned = True
+                pinned += 1
+            except Exception as error:
+                skipped += 1
+                failures.append(u"  {} (Id {}): {}".format(
+                    element.Name, element.Id.GetIdValue(), error))
+
+    if transaction.status != TransactionStatus.Committed:
+        print u"Revit не подтвердил транзакцию закрепления осей и уровней."
+        return
+    print u"Оси и уровни: закреплено {} | Уже закреплено: {} | Пропущено: {}".format(
+        pinned, already, skipped)
+    for failure in failures:
+        print failure
+
+
 def main():
+    if not doc.IsWorkshared:
+        forms.alert(u"Сопоставление РН доступно только в модели с совместной работой.",
+                    title=u"Сопоставить РН")
+        return
+
     report = EditorReport(doc)
     workset_table = doc.GetWorksetTable()
     collector = FilteredWorksetCollector(doc)
+    user_worksets = list(collector.OfKind(WorksetKind.UserWorkset))
     marker = LINK_WORKSET_MARKER.upper()
     link_worksets = [
-        ws for ws in collector.OfKind(WorksetKind.UserWorkset)
+        ws for ws in user_worksets
         if marker in ws.Name.upper()
     ]
     worksets_by_section = {}
@@ -325,7 +449,19 @@ def main():
                 else:
                     assignments.append((link, workset))
 
-    if assignments or planned_worksets:
+    if planned_worksets:
+        creation_dialog = WorksetCreationWindow(planned_worksets)
+        if not creation_dialog.ShowDialog():
+            for links in planned_worksets.values():
+                for link in links:
+                    file_name = link.Name.split(u" : ", 1)[0]
+                    record_unmatched(unmatched, get_sections(file_name), link, workset_table)
+            planned_worksets.clear()
+            print u"Создание рабочих наборов АР пропущено пользователем."
+
+    datum_assignments, datum_summaries = plan_datum_worksets(report, user_worksets)
+
+    if assignments or planned_worksets or datum_assignments:
         with revit.Transaction("BIM: Сопоставление РН") as transaction:
             for name, links in sorted(planned_worksets.items()):
                 workset = Workset.Create(doc, name)
@@ -333,6 +469,10 @@ def main():
                 assignments.extend((link, workset) for link in links)
             for link, workset in assignments:
                 set_link_ws(link, workset)
+            for param, workset in datum_assignments:
+                # WorksetId — отдельный тип Revit API, не ElementId.
+                if not param.Set(workset.Id.IntegerValue):
+                    raise Exception(u"Не удалось назначить рабочий набор «{}».".format(workset.Name))
 
         if transaction.status != TransactionStatus.Committed:
             print u"Revit не подтвердил транзакцию сопоставления рабочих наборов."
@@ -342,6 +482,9 @@ def main():
             print u"Создан рабочий набор: {}".format(name)
 
     show_workset_report(link_instances.Count, len(assignments), unmatched, link_worksets)
+    for summary in datum_summaries:
+        print summary
+    confirm_pin_datums(report)
     report.show_report()
 
 
