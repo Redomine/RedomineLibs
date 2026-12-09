@@ -11,3 +11,6 @@ __pycache__/
 # Windows metadata
 Thumbs.db
 Desktop.ini
+
+# Local VK Workspace exports and analysis
+/VKWorkspace_Export/
