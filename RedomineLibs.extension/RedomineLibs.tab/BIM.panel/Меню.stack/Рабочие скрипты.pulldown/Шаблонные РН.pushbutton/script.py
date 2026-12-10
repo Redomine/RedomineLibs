@@ -3,6 +3,9 @@
 
 import clr
 clr.AddReference("RevitAPI")
+clr.AddReference("dosymep.Revit.dll")
+import dosymep
+clr.ImportExtensions(dosymep.Revit)
 
 from Autodesk.Revit.DB import FilteredWorksetCollector
 from Autodesk.Revit.DB import FilteredElementCollector
@@ -42,6 +45,32 @@ WORKSET_NAMES = [
     u"99_Оси секций",
     u"99_Уровни секций"
 ]
+
+VK_WORKSET_NAMES = [
+    u"00_Связи_DWG",
+    u"00_Связи_RVT_00_КООРД",
+    u"00_Связи_RVT_01_AP_(Номер связи)",
+    u"00_Связи_RVT_02_КР_(Номер связи)",
+    u"00_Связи_RVT_03_ОВ ИТП_(Номер связи)",
+    u"00_Связи_RVT_03_ОВ_(Номер связи)",
+    u"00_Связи_RVT_04_ВК_(Номер связи)",
+    u"00_Связи_RVT_05_ЭОМ_Номер связи",
+    u"00_Связи_RVT_06_CC_Номер связи",
+    u"04_ВК_00_Оси",
+    u"04_ВК_00_Уровни",
+    u"04_ВК_01_Водоснабжение",
+    u"04_ВК_02_Канализация",
+    u"04_ВК_03_Пожаротушение",
+    u"04_ВК_04_Оборудование и сантехника",
+    u"04_ВК_20_Задания на отверстия",
+    u"99_Немоделируемые элементы",
+    u"99_Оси секций",
+    u"99_Уровни секций"
+]
+
+VK_TARGET_WORKSET_NAME = u"04_ВК_01_Водоснабжение"
+VK_GRIDS_WORKSET_NAME = u"04_ВК_00_Оси"
+VK_LEVELS_WORKSET_NAME = u"04_ВК_00_Уровни"
 
 HEATING_WORKSET_NAME = u"03_ОВ_02_Отопление"
 VENTILATION_WORKSET_NAME = u"03_ОВ_01_Общеобменная вентиляция"
@@ -149,9 +178,15 @@ def resolve_element_target_workset(element, default_workset, grids_workset, leve
         return default_workset
 
     try:
-        category_id = category.Id.IntegerValue
+        category_id = category.Id.GetIdValue()
     except Exception:
         return default_workset
+
+    if (default_workset.Name == VK_TARGET_WORKSET_NAME
+            and category_id in (int(BuiltInCategory.OST_Grids), int(BuiltInCategory.OST_Levels))):
+        current_workset = element.Document.GetWorksetTable().GetWorkset(element.WorksetId)
+        if current_workset is not None and current_workset.Name.startswith(u"99_"):
+            return current_workset
 
     if grids_workset is not None and category_id == int(BuiltInCategory.OST_Grids):
         return grids_workset
@@ -186,7 +221,7 @@ def move_model_elements_to_target_workset(document, target_workset, grids_workse
                 elif status == "readonly_or_missing":
                     skipped_readonly += 1
             except Exception as ex:
-                failed_items.append((element.Id.IntegerValue, str(ex)))
+                failed_items.append((element.Id.GetIdValue(), str(ex)))
 
     return changed_count, skipped_readonly, failed_items
 
@@ -205,12 +240,14 @@ def move_group_types_to_target_workset(document, target_workset):
             elif status == "readonly_or_missing":
                 skipped_readonly += 1
         except Exception as ex:
-            failed_items.append((group_type.Id.IntegerValue, str(ex)))
+            failed_items.append((group_type.Id.GetIdValue(), str(ex)))
 
     return changed_count, skipped_readonly, failed_items
 
 
 def resolve_link_target_workset(link_name, ws_building, ws_parking):
+    if ws_building.Name == VK_TARGET_WORKSET_NAME:
+        return ws_building
     if "PRK" in link_name:
         return ws_parking
     if "K1" in link_name or "K2" in link_name or "K3" in link_name:
@@ -245,7 +282,7 @@ def move_links_to_target_worksets(document, ws_building, ws_parking):
                 elif status_type == "readonly_or_missing":
                     skipped_readonly += 1
         except Exception as ex:
-            failed.append((link.Id.IntegerValue, link.Name, str(ex)))
+            failed.append((link.Id.GetIdValue(), link.Name, str(ex)))
 
     return moved_instances, moved_types, skipped_readonly, failed
 
@@ -280,7 +317,7 @@ def get_workset_element_count(document, workset):
     return element_count + element_type_count
 
 
-def delete_empty_non_template_worksets(document):
+def delete_empty_non_template_worksets(document, template_names):
     deleted = []
     not_empty = []
     closed = []
@@ -289,7 +326,7 @@ def delete_empty_non_template_worksets(document):
 
     all_worksets = get_user_worksets(document)
     for ws in all_worksets:
-        if ws.Name in WORKSET_NAMES:
+        if ws.Name in template_names:
             continue
 
         try:
@@ -323,8 +360,17 @@ def main():
         )
         return
 
+    template_choice = forms.CommandSwitchWindow.show(
+        [u"По умолчанию (ОВ)", u"ВК"],
+        message=u"Какие шаблонные рабочие наборы внедрить?"
+    )
+    if template_choice is None:
+        return
+
+    is_vk_template = template_choice == u"ВК"
+    workset_names = VK_WORKSET_NAMES if is_vk_template else WORKSET_NAMES
     existing_names = get_existing_workset_names(doc)
-    names_to_create = [name for name in WORKSET_NAMES if name not in existing_names]
+    names_to_create = [name for name in workset_names if name not in existing_names]
 
     created = []
     create_failed = []
@@ -346,7 +392,7 @@ def main():
             raise
 
     model_name = doc.Title or ""
-    target_workset_name = resolve_target_workset_name(model_name)
+    target_workset_name = VK_TARGET_WORKSET_NAME if is_vk_template else resolve_target_workset_name(model_name)
 
     moved_elements_count = 0
     skipped_readonly_elements = 0
@@ -374,13 +420,15 @@ def main():
             )
             return
 
-        grids_workset = find_workset_by_name(doc, GRIDS_WORKSET_NAME)
-        levels_workset = find_workset_by_name(doc, LEVELS_WORKSET_NAME)
+        grids_name = VK_GRIDS_WORKSET_NAME if is_vk_template else GRIDS_WORKSET_NAME
+        levels_name = VK_LEVELS_WORKSET_NAME if is_vk_template else LEVELS_WORKSET_NAME
+        grids_workset = find_workset_by_name(doc, grids_name)
+        levels_workset = find_workset_by_name(doc, levels_name)
         if grids_workset is None or levels_workset is None:
             forms.alert(
                 u"Не найдены рабочие наборы для осей/уровней:\n{0}\n{1}".format(
-                    GRIDS_WORKSET_NAME,
-                    LEVELS_WORKSET_NAME
+                    grids_name,
+                    levels_name
                 ),
                 title=u"Шаблонные РН",
                 exitscript=True
@@ -399,8 +447,8 @@ def main():
             group_types_transaction.RollBack()
             raise
 
-        ws_building = find_workset_by_name(doc, LINKS_BUILDING_WORKSET_NAME)
-        ws_parking = find_workset_by_name(doc, LINKS_PARKING_WORKSET_NAME)
+        ws_building = target_workset if is_vk_template else find_workset_by_name(doc, LINKS_BUILDING_WORKSET_NAME)
+        ws_parking = target_workset if is_vk_template else find_workset_by_name(doc, LINKS_PARKING_WORKSET_NAME)
         if ws_building is None or ws_parking is None:
             forms.alert(
                 u"Не найдены рабочие наборы для раскладки связей:\n{0}\n{1}".format(
@@ -430,13 +478,13 @@ def main():
     cleanup_transaction = Transaction(doc, u"BIM: Удаление пустых РН вне шаблона")
     cleanup_transaction.Start()
     try:
-        deleted_empty_worksets, not_empty_non_template_worksets, closed_non_template_worksets, cannot_delete_non_template_worksets, cleanup_failed = delete_empty_non_template_worksets(doc)
+        deleted_empty_worksets, not_empty_non_template_worksets, closed_non_template_worksets, cannot_delete_non_template_worksets, cleanup_failed = delete_empty_non_template_worksets(doc, workset_names)
         cleanup_transaction.Commit()
     except Exception:
         cleanup_transaction.RollBack()
         raise
 
-    summary = u"Создано рабочих наборов: {0}".format(len(created))
+    summary = u"Шаблон: {0}\nСоздано рабочих наборов: {1}".format(template_choice, len(created))
     if created:
         summary += u"\n\n" + u"\n".join(created)
 
@@ -448,6 +496,9 @@ def main():
         summary += u"\n\nИмя модели не содержит OT/VN. Перенос элементов и связей не выполнялся."
     else:
         summary += u"\n\nРежим модели: {0}".format(target_workset_name)
+        if is_vk_template:
+            summary += u"\nВсе элементы и связи направлены в РН водоснабжения; оси и уровни — в отдельные РН."
+            summary += u"\nОси и уровни в РН 99_* сохранены. Связи учтены в общем числе элементов."
         summary += u"\nПеренесено элементов в целевой РН: {0}".format(moved_elements_count)
         summary += u"\nПропущено элементов (readonly/без параметра РН): {0}".format(skipped_readonly_elements)
         summary += u"\nПеренесено типов групп в целевой РН: {0}".format(moved_group_types_count)
