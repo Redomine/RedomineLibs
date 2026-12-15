@@ -15,7 +15,7 @@ HOST_PATTERN = re.compile(r"^[a-z0-9][a-z0-9.-]*\Z", re.I)
 CODE_PATTERN = re.compile(r"\b[A-Z0-9]+-[A-Z0-9.]+\b", re.I)
 INVALID_PART = re.compile(r'[\\|?#:*"<>\x00-\x1f]')
 REQUEST_TIMEOUT_MS = 15000
-INITIAL_FOLDER_KEYWORDS = (u"ов", u"вк")
+INITIAL_FOLDER_KEYWORDS = (u"ов", u"вк", u"koord", u"coord", u"координация")
 
 
 def load_catalog(path):

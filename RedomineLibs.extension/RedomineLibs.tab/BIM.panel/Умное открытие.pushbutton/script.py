@@ -6,26 +6,38 @@ import tempfile
 from collections import OrderedDict
 
 from Autodesk.Revit.Exceptions import OperationCanceledException
-from pyrevit import DB, HOST_APP, forms
+from pyrevit import DB, HOST_APP, forms, framework
 from System import Action, Array, Environment, String
 from System.Collections.Generic import List
 from System.IO import Directory
+from System.Windows import Thickness
 from System.Windows.Threading import DispatcherPriority
 
-from server_catalog import contents, find_models, load_catalog, matches_project
+from server_catalog import INITIAL_FOLDER_KEYWORDS, contents, find_models, load_catalog, matches_project
 from server_catalog import parse_path, rsn_path, scan_models
 
 
 TITLE = u"Умное открытие"
+OPENING_MODES = (u"Без рабочих наборов", u"Выбрать рабочие наборы")
+WORKSET_SELECTION_MODE = 1
 DEFAULT_CLOSED_KEYWORDS = (u"Связи", u"Связь", u"Связанный")
 ALL_FOLDERS = u"Все папки"
+INITIAL_FOLDERS_LABEL = u", ".join(keyword.upper() for keyword in INITIAL_FOLDER_KEYWORDS)
 COMMAND_DIR = os.path.dirname(__file__)
 CATALOG = os.path.join(COMMAND_DIR, "local_data", "projects.json")
+
+
+def set_opening_options(window, mode_index, detach):
+    window.OpeningMode.ItemsSource = Array[String](OPENING_MODES)
+    window.OpeningMode.SelectedIndex = mode_index
+    window.DetachModel.Content = u"Отсоединить модель и сохранить рабочие наборы"
+    window.DetachModel.IsChecked = detach
 
 
 class ObjectPicker(forms.WPFWindow):
     def __init__(self, catalog, current):
         forms.WPFWindow.__init__(self, os.path.join(COMMAND_DIR, "ObjectPicker.xaml"))
+        set_opening_options(self, WORKSET_SELECTION_MODE, False)
         self.Title = u"{} — Revit {}".format(TITLE, current)
         self.rows = sorted(catalog, key=lambda row: (row[0] != current, row[2].lower(), row[0], row[1]))
         self.visible_rows = []
@@ -84,7 +96,7 @@ def version_message(current, available):
 
 
 class ModelPicker(forms.SelectFromList):
-    def __init__(self, host, version, project, paths, remaining, root_models):
+    def __init__(self, host, version, project, paths, remaining, root_models, mode_index, detach):
         self.host = host
         self.version = version
         self.project = project
@@ -93,7 +105,7 @@ class ModelPicker(forms.SelectFromList):
         self.items_by_path = {}
         self.add_paths(paths)
         forms.SelectFromList.__init__(
-            self, self.groups(), title=u"{} — папки ОВ и ВК".format(project),
+            self, self.groups(), title=u"{} — папки {}".format(project, INITIAL_FOLDERS_LABEL),
             width=920, height=610, multiselect=True, return_all=True,
             sort_groups="unsorted", default_group=ALL_FOLDERS,
             group_selector_title=u"Папка", button_name=u"Продолжить",
@@ -101,6 +113,24 @@ class ModelPicker(forms.SelectFromList):
         self.reset_b.Content = u"Загрузить остальные папки"
         self.reset_b.Width = 205
         self.select_b.IsEnabled = bool(self.items_by_path)
+        controls = framework.Controls
+        self.OpeningMode = controls.ComboBox()
+        self.OpeningMode.Padding = Thickness(6, 4, 6, 4)
+        self.DetachModel = controls.CheckBox()
+        self.DetachModel.Margin = Thickness(0, 8, 0, 0)
+        set_opening_options(self, mode_index, detach)
+
+        label = controls.Label()
+        label.Content = u"Режим открытия"
+        label.Target = self.OpeningMode
+        label.Padding = Thickness(0, 0, 0, 5)
+        options = controls.StackPanel()
+        options.Margin = Thickness(0, 12, 0, 0)
+        options.Children.Add(label)
+        options.Children.Add(self.OpeningMode)
+        options.Children.Add(self.DetachModel)
+        footer = self.select_b.Parent
+        footer.Children.Insert(footer.Children.IndexOf(self.select_b), options)
 
     def add_paths(self, paths):
         for path in paths:
@@ -135,7 +165,7 @@ class ModelPicker(forms.SelectFromList):
             forms.alert(u"В папках объекта модели не найдены.", title=TITLE)
 
 
-def choose_models(row, current):
+def choose_models(row, current, mode_index, detach):
     version, host, project = row
     if current != version:
         raise ValueError(version_message(current, [version]))
@@ -151,13 +181,14 @@ def choose_models(row, current):
     if errors:
         forms.alert(u"Часть папок не удалось проверить.\n\n" + u"\n".join(errors), title=TITLE)
 
-    picker = ModelPicker(host, version, project, paths, remaining, root_models)
+    picker = ModelPicker(host, version, project, paths, remaining, root_models, mode_index, detach)
     if not paths:
-        picker.Title = u"{} — в папках ОВ и ВК модели не найдены".format(project)
+        picker.Title = u"{} — в папках {} модели не найдены".format(project, INITIAL_FOLDERS_LABEL)
     picker.ShowDialog()
     if picker.response is None:
-        return []
-    return [item.unwrap() for item in picker.groups()[ALL_FOLDERS] if item.checked]
+        return [], mode_index, detach
+    selected = [item.unwrap() for item in picker.groups()[ALL_FOLDERS] if item.checked]
+    return selected, picker.OpeningMode.SelectedIndex, bool(picker.DetachModel.IsChecked)
 
 
 def versions_for_folder(host, folder, catalog):
@@ -261,6 +292,8 @@ def main():
     picker = ObjectPicker(catalog, current)
     if not picker.ShowDialog():
         return
+    mode_index = picker.OpeningMode.SelectedIndex
+    detach = bool(picker.DetachModel.IsChecked)
     exact = picker.path is not None
     if exact:
         host, parts = picker.path
@@ -277,13 +310,12 @@ def main():
                 raise ValueError(version_message(current, known))
         paths = [rsn_path(host, parts)]
     else:
-        paths = choose_models(picker.project, current)
+        paths, mode_index, detach = choose_models(picker.project, current, mode_index, detach)
     if not paths:
         return
 
-    detach = bool(picker.DetachModel.IsChecked)
-    select_worksets = picker.OpeningMode.SelectedIndex == 1
-    opening_message = u"Открытие модели — {}".format(picker.OpeningMode.SelectedItem.Content)
+    select_worksets = mode_index == WORKSET_SELECTION_MODE
+    opening_message = u"Открытие модели — {}".format(OPENING_MODES[mode_index])
     if detach:
         opening_message += u" · Отсоединение с сохранением рабочих наборов"
     failures = []

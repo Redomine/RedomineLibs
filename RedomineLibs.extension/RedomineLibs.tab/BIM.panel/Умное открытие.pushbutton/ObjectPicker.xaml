@@ -16,12 +16,8 @@
     <StackPanel Grid.Row="0" Margin="0,0,0,12">
       <Label Target="{Binding ElementName=OpeningMode}" Padding="0,0,0,5"
              Content="Режим открытия"/>
-      <ComboBox x:Name="OpeningMode" Padding="6,4" SelectedIndex="1">
-        <ComboBoxItem Content="Без рабочих наборов"/>
-        <ComboBoxItem Content="Выбрать рабочие наборы"/>
-      </ComboBox>
-      <CheckBox x:Name="DetachModel" Margin="0,8,0,0"
-                Content="Отсоединить модель и сохранить рабочие наборы"/>
+      <ComboBox x:Name="OpeningMode" Padding="6,4"/>
+      <CheckBox x:Name="DetachModel" Margin="0,8,0,0"/>
     </StackPanel>
     <Label Grid.Row="1" Target="{Binding ElementName=ObjectFilter}" Padding="0,0,0,5"
            Content="Имя объекта, версия Revit или сервер"/>
