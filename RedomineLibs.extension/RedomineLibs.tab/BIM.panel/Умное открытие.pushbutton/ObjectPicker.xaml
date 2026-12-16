@@ -1,10 +1,12 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Умное открытие" Width="650" Height="640"
-        MinWidth="490" MinHeight="450" WindowStartupLocation="CenterOwner"
+        Title="Умное открытие" Width="650" Height="700"
+        MinWidth="490" MinHeight="520" WindowStartupLocation="CenterOwner"
         ShowInTaskbar="False" FontFamily="Segoe UI" FontSize="13">
   <Grid Margin="18">
     <Grid.RowDefinitions>
+      <RowDefinition Height="Auto"/>
+      <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
       <RowDefinition Height="Auto"/>
@@ -19,10 +21,21 @@
       <ComboBox x:Name="OpeningMode" Padding="6,4"/>
       <CheckBox x:Name="DetachModel" Margin="0,8,0,0"/>
     </StackPanel>
-    <Label Grid.Row="1" Target="{Binding ElementName=ObjectFilter}" Padding="0,0,0,5"
+    <Label Grid.Row="1" Target="{Binding ElementName=LocalFolder}" Padding="0,0,0,5"
+           Content="Папка для локальных копий"/>
+    <Grid Grid.Row="2" Margin="0,0,0,12">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*"/>
+        <ColumnDefinition Width="Auto"/>
+      </Grid.ColumnDefinitions>
+      <TextBox x:Name="LocalFolder" Padding="6,4"/>
+      <Button x:Name="BrowseFolderButton" Grid.Column="1" Margin="10,0,0,0"
+              Padding="12,4" Content="Обзор..."/>
+    </Grid>
+    <Label Grid.Row="3" Target="{Binding ElementName=ObjectFilter}" Padding="0,0,0,5"
            Content="Имя объекта, версия Revit или сервер"/>
-    <TextBox x:Name="ObjectFilter" Grid.Row="2" Padding="6,4" Margin="0,0,0,10"/>
-    <ListBox x:Name="Objects" Grid.Row="3" SelectionMode="Single"
+    <TextBox x:Name="ObjectFilter" Grid.Row="4" Padding="6,4" Margin="0,0,0,10"/>
+    <ListBox x:Name="Objects" Grid.Row="5" SelectionMode="Single"
              ScrollViewer.HorizontalScrollBarVisibility="Auto">
       <ListBox.ItemContainerStyle>
         <Style TargetType="ListBoxItem">
@@ -30,10 +43,10 @@
         </Style>
       </ListBox.ItemContainerStyle>
     </ListBox>
-    <TextBlock x:Name="StatusText" Grid.Row="4" Margin="0,6,0,0" TextWrapping="Wrap"/>
-    <Label Grid.Row="5" Target="{Binding ElementName=ExactPath}" Padding="0,12,0,5"
+    <TextBlock x:Name="StatusText" Grid.Row="6" Margin="0,6,0,0" TextWrapping="Wrap"/>
+    <Label Grid.Row="7" Target="{Binding ElementName=ExactPath}" Padding="0,12,0,5"
            Content="Или вставьте точный RSN-путь к модели"/>
-    <Grid Grid.Row="6">
+    <Grid Grid.Row="8">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*"/>
         <ColumnDefinition Width="Auto"/>

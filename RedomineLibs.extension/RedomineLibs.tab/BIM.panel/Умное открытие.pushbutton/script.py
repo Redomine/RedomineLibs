@@ -2,11 +2,11 @@
 """Открытие моделей Revit Server с выбором пользовательских рабочих наборов."""
 
 import os
-import tempfile
+import re
 from collections import OrderedDict
 
 from Autodesk.Revit.Exceptions import OperationCanceledException
-from pyrevit import DB, HOST_APP, forms, framework
+from pyrevit import DB, HOST_APP, forms, framework, script
 from System import Action, Array, Environment, String
 from System.Collections.Generic import List
 from System.IO import Directory
@@ -25,31 +25,82 @@ ALL_FOLDERS = u"Все папки"
 INITIAL_FOLDERS_LABEL = u", ".join(keyword.upper() for keyword in INITIAL_FOLDER_KEYWORDS)
 COMMAND_DIR = os.path.dirname(__file__)
 CATALOG = os.path.join(COMMAND_DIR, "local_data", "projects.json")
+SETTINGS_SECTION = "SmartOpen"
 
 
-def set_opening_options(window, mode_index, detach):
+def local_folder_settings(version):
+    config = script.get_config("{}_{}".format(SETTINGS_SECTION, version))
+    folder = getattr(config, "local_folder", None)
+    if not folder:
+        folder = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
+    return config, folder
+
+
+def checked_local_folder(window):
+    folder = window.LocalFolder.Text.strip()
+    expanded = Environment.ExpandEnvironmentVariables(folder)
+    if not folder or not os.path.isabs(expanded):
+        forms.alert(u"Укажите полный путь к папке для локальных копий.", title=TITLE)
+        window.LocalFolder.Focus()
+        return None
+    return folder
+
+
+def save_local_folder(config, folder):
+    config.local_folder = folder
+    script.save_config()
+
+
+def browse_local_folder(window):
+    folder = forms.pick_folder(title=u"Папка для локальных копий", owner=window)
+    if folder:
+        window.LocalFolder.Text = folder
+
+
+def next_local_model_path(path, local_folder, user_name):
+    folder = Environment.ExpandEnvironmentVariables(local_folder)
+    model_name = os.path.splitext(path.rsplit(u"/", 1)[-1])[0]
+    safe_user_name = re.sub(
+        r'[<>:"/\\|?*\x00-\x1f]', u"_", unicode(user_name)).strip(" .") or u"user"
+    local_name = u"{}_{}".format(model_name, safe_user_name)
+    candidate = os.path.join(folder, local_name + u".rvt")
+    suffix = 1
+    while os.path.exists(candidate):
+        candidate = os.path.join(folder, u"{}_{}.rvt".format(local_name, suffix))
+        suffix += 1
+    return candidate
+
+
+def set_opening_options(window, mode_index, detach, local_folder):
     window.OpeningMode.ItemsSource = Array[String](OPENING_MODES)
     window.OpeningMode.SelectedIndex = mode_index
     window.DetachModel.Content = u"Отсоединить модель и сохранить рабочие наборы"
     window.DetachModel.IsChecked = detach
+    window.LocalFolder.Text = local_folder
 
 
 class ObjectPicker(forms.WPFWindow):
     def __init__(self, catalog, current):
         forms.WPFWindow.__init__(self, os.path.join(COMMAND_DIR, "ObjectPicker.xaml"))
-        set_opening_options(self, WORKSET_SELECTION_MODE, False)
+        self.config, local_folder = local_folder_settings(current)
+        set_opening_options(self, WORKSET_SELECTION_MODE, False, local_folder)
         self.Title = u"{} — Revit {}".format(TITLE, current)
         self.rows = sorted(catalog, key=lambda row: (row[0] != current, row[2].lower(), row[0], row[1]))
         self.visible_rows = []
         self.project = None
         self.path = None
+        self.local_folder = None
         self.ObjectFilter.TextChanged += self.filter_objects
         self.ExactPath.TextChanged += self.update_action
         self.Objects.SelectionChanged += self.update_action
         self.Objects.MouseDoubleClick += self.accept
         self.ContinueButton.Click += self.accept
+        self.BrowseFolderButton.Click += self.browse_folder
         self.filter_objects(None, None)
         self.ObjectFilter.Focus()
+
+    def browse_folder(self, sender, args):
+        browse_local_folder(self)
 
     def filter_objects(self, sender, args):
         terms = self.ObjectFilter.Text.lower().split()
@@ -75,6 +126,9 @@ class ObjectPicker(forms.WPFWindow):
         self.ContinueButton.IsEnabled = exact or self.Objects.SelectedIndex >= 0
 
     def accept(self, sender, args):
+        local_folder = checked_local_folder(self)
+        if local_folder is None:
+            return
         value = self.ExactPath.Text.strip()
         if value:
             try:
@@ -87,6 +141,8 @@ class ObjectPicker(forms.WPFWindow):
             self.project = self.visible_rows[self.Objects.SelectedIndex]
         else:
             return
+        save_local_folder(self.config, local_folder)
+        self.local_folder = local_folder
         self.DialogResult = True
 
 
@@ -96,17 +152,20 @@ def version_message(current, available):
 
 
 class ModelPicker(forms.SelectFromList):
-    def __init__(self, host, version, project, paths, remaining, root_models, mode_index, detach):
+    def __init__(self, host, version, project, paths, remaining, root_models,
+                 mode_index, detach, config, local_folder):
         self.host = host
         self.version = version
         self.project = project
         self.remaining = remaining
         self.root_models = root_models
+        self.config = config
+        self.local_folder = local_folder
         self.items_by_path = {}
         self.add_paths(paths)
         forms.SelectFromList.__init__(
             self, self.groups(), title=u"{} — папки {}".format(project, INITIAL_FOLDERS_LABEL),
-            width=920, height=610, multiselect=True, return_all=True,
+            width=920, height=690, multiselect=True, return_all=True,
             sort_groups="unsorted", default_group=ALL_FOLDERS,
             group_selector_title=u"Папка", button_name=u"Продолжить",
             resetfunc=self.load_remaining if remaining or root_models else None)
@@ -118,19 +177,47 @@ class ModelPicker(forms.SelectFromList):
         self.OpeningMode.Padding = Thickness(6, 4, 6, 4)
         self.DetachModel = controls.CheckBox()
         self.DetachModel.Margin = Thickness(0, 8, 0, 0)
-        set_opening_options(self, mode_index, detach)
+        self.LocalFolder = controls.TextBox()
+        self.LocalFolder.Padding = Thickness(6, 4, 6, 4)
+        self.BrowseFolderButton = controls.Button()
+        self.BrowseFolderButton.Content = u"Обзор..."
+        self.BrowseFolderButton.Padding = Thickness(12, 4, 12, 4)
+        self.BrowseFolderButton.Margin = Thickness(8, 0, 0, 0)
+        self.BrowseFolderButton.Click += self.browse_folder
+        set_opening_options(self, mode_index, detach, local_folder)
 
         label = controls.Label()
         label.Content = u"Режим открытия"
         label.Target = self.OpeningMode
         label.Padding = Thickness(0, 0, 0, 5)
+        folder_label = controls.Label()
+        folder_label.Content = u"Папка для локальных копий"
+        folder_label.Target = self.LocalFolder
+        folder_label.Padding = Thickness(0, 8, 0, 5)
+        folder_row = controls.DockPanel()
+        controls.DockPanel.SetDock(self.BrowseFolderButton, controls.Dock.Right)
+        folder_row.Children.Add(self.BrowseFolderButton)
+        folder_row.Children.Add(self.LocalFolder)
         options = controls.StackPanel()
         options.Margin = Thickness(0, 12, 0, 0)
         options.Children.Add(label)
         options.Children.Add(self.OpeningMode)
         options.Children.Add(self.DetachModel)
+        options.Children.Add(folder_label)
+        options.Children.Add(folder_row)
         footer = self.select_b.Parent
         footer.Children.Insert(footer.Children.IndexOf(self.select_b), options)
+
+    def browse_folder(self, sender, args):
+        browse_local_folder(self)
+
+    def button_select(self, sender, args):
+        local_folder = checked_local_folder(self)
+        if local_folder is None:
+            return
+        save_local_folder(self.config, local_folder)
+        self.local_folder = local_folder
+        forms.SelectFromList.button_select(self, sender, args)
 
     def add_paths(self, paths):
         for path in paths:
@@ -165,7 +252,7 @@ class ModelPicker(forms.SelectFromList):
             forms.alert(u"В папках объекта модели не найдены.", title=TITLE)
 
 
-def choose_models(row, current, mode_index, detach):
+def choose_models(row, current, mode_index, detach, config, local_folder):
     version, host, project = row
     if current != version:
         raise ValueError(version_message(current, [version]))
@@ -181,14 +268,16 @@ def choose_models(row, current, mode_index, detach):
     if errors:
         forms.alert(u"Часть папок не удалось проверить.\n\n" + u"\n".join(errors), title=TITLE)
 
-    picker = ModelPicker(host, version, project, paths, remaining, root_models, mode_index, detach)
+    picker = ModelPicker(host, version, project, paths, remaining, root_models,
+                         mode_index, detach, config, local_folder)
     if not paths:
         picker.Title = u"{} — в папках {} модели не найдены".format(project, INITIAL_FOLDERS_LABEL)
     picker.ShowDialog()
     if picker.response is None:
-        return [], mode_index, detach
+        return [], mode_index, detach, local_folder
     selected = [item.unwrap() for item in picker.groups()[ALL_FOLDERS] if item.checked]
-    return selected, picker.OpeningMode.SelectedIndex, bool(picker.DetachModel.IsChecked)
+    return (selected, picker.OpeningMode.SelectedIndex,
+            bool(picker.DetachModel.IsChecked), picker.local_folder)
 
 
 def versions_for_folder(host, folder, catalog):
@@ -229,7 +318,7 @@ def choose_workset_ids(source_path, path):
     return [item.unwrap().Id for item in selection if item.checked]
 
 
-def open_model(path, detach, select_worksets, opening_message):
+def open_model(path, local_folder, detach, select_worksets, opening_message):
     source_path = DB.ModelPathUtils.ConvertUserVisiblePathToModelPath(path)
     selected_ids = choose_workset_ids(source_path, path) if select_worksets else []
     if selected_ids is None:
@@ -237,7 +326,6 @@ def open_model(path, detach, select_worksets, opening_message):
 
     options = DB.OpenOptions()
     worksets = DB.WorksetConfiguration(DB.WorksetConfigurationOption.CloseAllWorksets)
-    local_folder = None
     try:
         if selected_ids:
             ids = List[DB.WorksetId]()
@@ -245,7 +333,6 @@ def open_model(path, detach, select_worksets, opening_message):
                 ids.Add(workset_id)
             worksets.Open(ids)
         options.SetOpenWorksetsConfiguration(worksets)
-        target_path = source_path
         if detach:
             options.DetachFromCentralOption = DB.DetachFromCentralOption.DetachAndPreserveWorksets
         else:
@@ -258,28 +345,18 @@ def open_model(path, detach, select_worksets, opening_message):
                 central_path = DB.ModelPathUtils.ConvertModelPathToUserVisiblePath(central)
                 if central_path.lower() == path.lower():
                     raise ValueError(u"Эта модель уже открыта в текущем сеансе Revit.")
-            root = os.path.join(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                                "Redomine", "SmartOpen")
-            Directory.CreateDirectory(root)
-            local_folder = tempfile.mkdtemp(dir=root)
-            local_file = os.path.join(local_folder, path.rsplit(u"/", 1)[-1])
-            target_path = DB.ModelPathUtils.ConvertUserVisiblePathToModelPath(local_file)
+        local_file = next_local_model_path(path, local_folder, HOST_APP.app.Username or u"user")
+        Directory.CreateDirectory(os.path.dirname(local_file))
+        target_path = DB.ModelPathUtils.ConvertUserVisiblePathToModelPath(local_file)
         with forms.WarningBar(title=opening_message) as bar:
             # Дать WPF отрисовать плашку до блокирующего вызова Revit API.
             bar.Dispatcher.Invoke(Action(lambda: None), DispatcherPriority.Background)
-            if not detach:
-                DB.WorksharingUtils.CreateNewLocal(source_path, target_path)
+            DB.WorksharingUtils.CreateNewLocal(source_path, target_path)
             HOST_APP.uiapp.OpenAndActivateDocument(target_path, options, False)
         return True
     finally:
         options.Dispose()
         worksets.Dispose()
-        if local_folder:
-            try:
-                # Удаление выполняется только для пустого каталога.
-                os.rmdir(local_folder)
-            except OSError:
-                pass
 
 
 def main():
@@ -294,6 +371,7 @@ def main():
         return
     mode_index = picker.OpeningMode.SelectedIndex
     detach = bool(picker.DetachModel.IsChecked)
+    local_folder = picker.local_folder
     exact = picker.path is not None
     if exact:
         host, parts = picker.path
@@ -310,7 +388,8 @@ def main():
                 raise ValueError(version_message(current, known))
         paths = [rsn_path(host, parts)]
     else:
-        paths, mode_index, detach = choose_models(picker.project, current, mode_index, detach)
+        paths, mode_index, detach, local_folder = choose_models(
+            picker.project, current, mode_index, detach, picker.config, local_folder)
     if not paths:
         return
 
@@ -322,7 +401,7 @@ def main():
     opened_count = 0
     for path in paths:
         try:
-            if open_model(path, detach, select_worksets, opening_message):
+            if open_model(path, local_folder, detach, select_worksets, opening_message):
                 opened_count += 1
             else:
                 failures.append(u"{}\nВыбор рабочих наборов отменён.".format(path))
