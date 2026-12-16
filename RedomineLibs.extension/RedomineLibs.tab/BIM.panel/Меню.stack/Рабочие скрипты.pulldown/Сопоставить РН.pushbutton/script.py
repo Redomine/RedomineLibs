@@ -40,8 +40,7 @@ from Autodesk.Revit.DB import ConnectorElement, MEPSystemClassification
 import os
 from pyrevit import revit, forms
 from System import Guid
-from System.Windows import TextWrapping, Thickness
-from System.Windows.Controls import ComboBox, TextBlock
+from System.Windows import Visibility
 import shutil
 
 
@@ -166,64 +165,112 @@ def get_building_candidates(candidates, buildings):
     return general
 
 
-def set_link_ws(link, ws):
-    param = link.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
-    if not param.IsReadOnly:
-        param.Set(ws.Id.IntegerValue)
+def matches_workset(choice, ws):
+    return (choice.links[0].GetElementType().WorksetId == ws.Id
+            and all(link.WorksetId == ws.Id for link in choice.links))
 
-    link_type = link.GetElementType()
-    type_param = link_type.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
-    if not type_param.IsReadOnly:
-        type_param.Set(ws.Id.IntegerValue)
+
+def set_link_ws(link, ws):
+    for element in (link, link.GetElementType()):
+        if element.WorksetId == ws.Id:
+            continue
+        param = element.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
+        if param is not None and not param.IsReadOnly:
+            param.Set(ws.Id.IntegerValue)
 
 
 def get_current_worksets_text(links, workset_table):
     def workset_name(element):
-        workset = workset_table.GetWorkset(element.WorksetId) if element is not None else None
+        workset = workset_table.GetWorkset(element.WorksetId)
         return workset.Name if workset is not None else u"не определён"
 
     instance_names = sorted(set(workset_name(link) for link in links))
     type_name = workset_name(links[0].GetElementType())
-    instance_label = u"экземпляра" if len(links) == 1 else u"экземпляров"
-    return u"Текущий РН {}: {}\nТекущий РН типа: {}".format(
-        instance_label, u"; ".join(instance_names), type_name)
+    if instance_names == [type_name]:
+        return type_name
+    return u"Экземпляры: {}\nТип: {}".format(u"; ".join(instance_names), type_name)
 
 
 class WorksetChoiceWindow(forms.WPFWindow):
-    def __init__(self, choices, summary):
+    def __init__(self, choices, summary, datum_plan, datum_count, pin_count):
         forms.WPFWindow.__init__(self, CHOICE_WINDOW_XAML)
         self.summary.Text = summary
+        self.datum_plan.Text = datum_plan
+        self.datum_count = datum_count
+        self.pin_count = pin_count
+        self.assign_datums.IsEnabled = self.assign_datums.IsChecked = bool(datum_count)
+        self.pin_datums.IsEnabled = bool(pin_count)
+        self.pin_datums.Content = u"Закрепить незакреплённые уровни и оси ({})".format(pin_count)
         self.rows = []
         workset_table = doc.GetWorksetTable()
         for choice in sorted(choices, key=lambda item: item.file_name.lower()):
-            label = TextBlock()
+            alternatives = [ws for ws in choice.candidates if not matches_workset(choice, ws)]
+            matched = len(alternatives) < len(choice.candidates)
+            choice = choice._replace(candidates=alternatives)
+            row = self.Resources["LinkRow"].LoadContent()
+            label = row.FindName("file_label")
             label.Text = choice.file_name
             if len(choice.links) > 1:
                 label.Text += u" (экземпляров: {})".format(len(choice.links))
-            if not choice.candidates and not choice.create_name:
-                label.Text += u" — подходящий РН не найден"
-            label.TextWrapping = TextWrapping.Wrap
-            label.Margin = Thickness(0, 0, 0, 4)
-            self.choice_rows.Children.Add(label)
+            row.FindName("current_label").Text = get_current_worksets_text(choice.links, workset_table)
+            combo = row.FindName("target")
+            hint = row.FindName("hint")
+            if not matched and not choice.candidates and not choice.create_name:
+                combo.Visibility = Visibility.Collapsed
+                hint.Text = u"Нет подходящего набора для связи. Изменений не будет."
+                self.missing_rows.Children.Add(row)
+                continue
 
-            current = TextBlock()
-            current.Text = get_current_worksets_text(choice.links, workset_table)
-            current.TextWrapping = TextWrapping.Wrap
-            current.FontSize = 11
-            current.Opacity = 0.75
-            current.Margin = Thickness(0, 0, 0, 4)
-            self.choice_rows.Children.Add(current)
-
-            combo = ComboBox()
-            options = [u"Пропустить"] + [ws.Name for ws in choice.candidates]
+            options = [u"Оставить как есть"] + [u"Перенести в «{}»".format(ws.Name) for ws in choice.candidates]
             if choice.create_name:
-                options.append(u"Создать РН: " + choice.create_name)
+                options.append(u"Создать и назначить «{}»".format(choice.create_name))
+                hint.Text = u"Отдельный набор «{}» отсутствует.".format(choice.create_name)
+            elif len(choice.candidates) > 1 and not matched:
+                hint.Text = u"Подходят несколько наборов. Выберите один для переноса."
+            else:
+                hint.Visibility = Visibility.Collapsed
             combo.ItemsSource = options
-            combo.SelectedIndex = 1 if len(choice.candidates) == 1 else 0
-            combo.Margin = Thickness(0, 0, 0, 12)
-            self.choice_rows.Children.Add(combo)
+            combo.SelectedIndex = 1 if len(choice.candidates) == 1 and not matched else 0
+            combo.ToolTip = u"\n".join(options)
+            if matched:
+                self.matched_rows.Children.Add(row)
+                if len(options) == 1:
+                    combo.Visibility = Visibility.Collapsed
+                    hint.Visibility = Visibility.Visible
+                    hint.Text = u"Изменений не требуется"
+                    hint.Foreground = self.datum_plan.Foreground
+                    continue
+            else:
+                self.choice_rows.Children.Add(row)
             self.rows.append((choice, combo))
+            combo.SelectionChanged += self.update_preview
+
+        for group, panel, title in (
+                (self.matched_group, self.matched_rows, u"Уже в подходящем наборе"),
+                (self.missing_group, self.missing_rows, u"Не удалось подобрать набор")):
+            group.Header = u"{} ({})".format(title, panel.Children.Count)
+            if not panel.Children.Count:
+                group.Visibility = Visibility.Collapsed
+        count = self.choice_rows.Children.Count
+        if count:
+            self.heading.Text = u"Проверьте назначения для связей ({})".format(count)
+            self.instructions.Text = u"Наборы подобраны по имени файла. Чтобы пропустить связь, выберите «Оставить как есть»."
+        else:
+            self.heading.Text = u"Нет предложений по переносу связей"
+            self.instructions.Text = u"Проверьте настройки уровней и осей внизу окна."
+        for checkbox in (self.assign_datums, self.pin_datums):
+            checkbox.Checked += self.update_preview
+            checkbox.Unchecked += self.update_preview
+        self.update_preview()
         self.apply_button.Click += self.confirm
+
+    def update_preview(self, sender=None, args=None):
+        links = sum(1 for choice, ws, create in self.selections() if ws is not None or create)
+        datums = self.datum_count if self.assign_datums.IsChecked else 0
+        pins = self.pin_count if self.pin_datums.IsChecked else 0
+        self.apply_button.IsEnabled = bool(links or datums or pins)
+        self.preview.Text = u"Связей к переносу: {}   ·   Уровней и осей: {}   ·   Закрепить: {}".format(
+            links, datums, pins)
 
     def confirm(self, sender, args):
         self.DialogResult = True
@@ -252,16 +299,14 @@ def plan_datum_worksets(report, user_worksets):
             (u"Оси", Grid, GRID_WORKSET_NAMES)):
         workset = get_priority_workset(names, worksets_by_name)
         if workset is None:
-            summaries.append(u"{}: подходящий РН не найден. Приоритеты: {}. Изменений нет.".format(
-                label, u"; ".join(names) if names else u"список пуст"))
+            summaries.append(u"{}: подходящий набор не найден".format(label))
             continue
 
         elements = FilteredElementCollector(doc).OfClass(element_class).WhereElementIsNotElementType()
-        total = already = skipped = planned = 0
+        total = skipped = planned = 0
         for element in elements:
             total += 1
             if element.WorksetId == workset.Id:
-                already += 1
                 continue
             if report.is_element_edited(element):
                 skipped += 1
@@ -272,9 +317,10 @@ def plan_datum_worksets(report, user_worksets):
                 continue
             assignments.append((param, workset))
             planned += 1
-        summaries.append(
-            u"{}: РН «{}» | Всего: {} | К назначению: {} | Уже в РН: {} | Пропущено: {}".format(
-                label, workset.Name, total, planned, already, skipped))
+        line = u"{}: перенести {} из {} в «{}»".format(label, planned, total, workset.Name)
+        if skipped:
+            line += u" (недоступно: {})".format(skipped)
+        summaries.append(line)
     return assignments, summaries
 
 
@@ -331,13 +377,13 @@ def main():
         for element in FilteredElementCollector(doc).OfClass(element_class).WhereElementIsNotElementType():
             if not element.Pinned and not report.is_element_edited(element):
                 datums_to_pin.append(element)
-    summary = u"Выберите РН для связей. Создание нового РН выполняется только при выборе «Создать РН»."
-    summary += u"\n\n" + u"\n".join(datum_summaries)
+    summary = u""
     if report.edited_reports:
         summary += u"\nЗанятые элементы пропущены. Владельцы: " + u", ".join(report.edited_reports)
     if report.status_report:
         summary += u"\n" + report.status_report
-    dialog = WorksetChoiceWindow(choices_by_type.values(), summary)
+    dialog = WorksetChoiceWindow(choices_by_type.values(), summary.strip(), u"\n".join(datum_summaries),
+                                 len(datum_assignments), len(datums_to_pin))
     if not dialog.ShowDialog():
         return
 
