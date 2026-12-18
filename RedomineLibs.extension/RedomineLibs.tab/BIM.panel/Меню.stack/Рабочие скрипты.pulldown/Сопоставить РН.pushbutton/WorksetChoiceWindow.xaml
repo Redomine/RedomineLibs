@@ -17,6 +17,19 @@
                     </StackPanel>
                     <StackPanel Grid.Column="1" VerticalAlignment="Center">
                         <ComboBox x:Name="target" Padding="6,4" />
+                        <StackPanel x:Name="rename_panel" Visibility="Collapsed" Margin="0,7,0,0">
+                            <TextBlock Text="Куда перенести связь" Margin="0,0,0,3" />
+                            <ComboBox x:Name="rename_target" Padding="6,4" />
+                            <TextBlock Text="Новое имя выбранного набора" Margin="0,7,0,3" />
+                            <TextBox x:Name="rename_name" Padding="6,4" />
+                            <TextBlock Text="Имя изменится для всех элементов этого набора." TextWrapping="Wrap"
+                                       Foreground="#865410" Margin="0,4,0,0" />
+                        </StackPanel>
+                        <StackPanel x:Name="name_panel" Visibility="Collapsed" Margin="0,7,0,0">
+                            <TextBlock Text="Имя нового рабочего набора" Margin="0,0,0,3" />
+                            <TextBox x:Name="new_name" Padding="6,4" />
+                        </StackPanel>
+                        <TextBlock x:Name="name_error" Visibility="Collapsed" Foreground="#A32A20" TextWrapping="Wrap" Margin="0,3,0,0" />
                         <TextBlock x:Name="hint" Foreground="#865410" TextWrapping="Wrap" Margin="0,4,0,0" />
                     </StackPanel>
                 </Grid>
@@ -67,6 +80,8 @@
                     </TextBlock.Style>
                 </TextBlock>
                 <CheckBox x:Name="pin_datums" />
+                <CheckBox x:Name="pin_links" IsChecked="True" Margin="0,8,0,0"
+                          ToolTip="Закрепить все доступные экземпляры прямых связей независимо от переноса в другой РН." />
             </StackPanel>
         </Border>
         <DockPanel Grid.Row="3" Margin="0,14,0,0">

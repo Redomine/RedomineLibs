@@ -170,13 +170,15 @@ def matches_workset(choice, ws):
             and all(link.WorksetId == ws.Id for link in choice.links))
 
 
-def set_link_ws(link, ws):
+def set_link_ws(link, ws, require_transfer=False):
     for element in (link, link.GetElementType()):
         if element.WorksetId == ws.Id:
             continue
         param = element.get_Parameter(BuiltInParameter.ELEM_PARTITION_PARAM)
-        if param is not None and not param.IsReadOnly:
-            param.Set(ws.Id.IntegerValue)
+        changed = param is not None and not param.IsReadOnly and param.Set(ws.Id.IntegerValue)
+        if require_transfer and not changed:
+            raise Exception(u"Не удалось перенести связь «{}» в «{}». Переименование отменено.".format(
+                link.Name, ws.Name))
 
 
 def get_current_worksets_text(links, workset_table):
@@ -191,21 +193,57 @@ def get_current_worksets_text(links, workset_table):
     return u"Экземпляры: {}\nТип: {}".format(u"; ".join(instance_names), type_name)
 
 
+RENAME_ACTION = u"Перенести и переименовать РН"
+
+
+def rename_error(ws, name, renames, owners):
+    if ws is None:
+        return u"Выберите целевой рабочий набор."
+    if name == ws.Name:
+        return u"Укажите новое имя выбранного набора."
+    error = new_workset_error(name)
+    if error:
+        return error
+    if renames.setdefault(ws.Name, name) != name:
+        return u"Для этого набора указаны разные новые имена."
+    if owners.setdefault(name.lower(), ws.Name) != ws.Name:
+        return u"Это имя уже выбрано для другого набора."
+    return u""
+
+
+def new_workset_error(name):
+    if not name:
+        return u"Введите имя рабочего набора."
+    if not NamingUtils.IsValidName(name):
+        return u"В имени есть недопустимые символы."
+    if not WorksetTable.IsWorksetNameUnique(doc, name):
+        return u"Рабочий набор с таким именем уже существует."
+    return u""
+
+
 class WorksetChoiceWindow(forms.WPFWindow):
-    def __init__(self, choices, summary, datum_plan, datum_count, pin_count):
+    def __init__(self, choices, summary, datum_plan, datum_count, pin_count, link_pin_count, parking_worksets):
         forms.WPFWindow.__init__(self, CHOICE_WINDOW_XAML)
         self.summary.Text = summary
         self.datum_plan.Text = datum_plan
         self.datum_count = datum_count
         self.pin_count = pin_count
+        self.link_pin_count = link_pin_count
+        self.pin_links.IsEnabled = self.pin_links.IsChecked = bool(link_pin_count)
+        self.pin_links.Content = u"Закрепить связи ({})".format(link_pin_count)
         self.assign_datums.IsEnabled = self.assign_datums.IsChecked = bool(datum_count)
         self.pin_datums.IsEnabled = bool(pin_count)
         self.pin_datums.Content = u"Закрепить незакреплённые уровни и оси ({})".format(pin_count)
         self.rows = []
         workset_table = doc.GetWorksetTable()
         for choice in sorted(choices, key=lambda item: item.file_name.lower()):
-            alternatives = [ws for ws in choice.candidates if not matches_workset(choice, ws)]
-            matched = len(alternatives) < len(choice.candidates)
+            candidates = choice.candidates
+            # Паркинг доступен вручную и не влияет на рекомендацию по корпусу.
+            if choice.sections == (u"АР",):
+                candidates = candidates + parking_worksets
+            alternatives = [ws for ws in candidates if not matches_workset(choice, ws)]
+            matched = len(alternatives) < len(candidates)
+            suggested = choice.candidates[0] if len(choice.candidates) == 1 and not matched else None
             choice = choice._replace(candidates=alternatives)
             row = self.Resources["LinkRow"].LoadContent()
             label = row.FindName("file_label")
@@ -215,35 +253,41 @@ class WorksetChoiceWindow(forms.WPFWindow):
             row.FindName("current_label").Text = get_current_worksets_text(choice.links, workset_table)
             combo = row.FindName("target")
             hint = row.FindName("hint")
-            if not matched and not choice.candidates and not choice.create_name:
-                combo.Visibility = Visibility.Collapsed
-                hint.Text = u"Нет подходящего набора для связи. Изменений не будет."
-                self.missing_rows.Children.Add(row)
-                continue
-
+            missing = not matched and not choice.candidates and not choice.create_name
             options = [u"Оставить как есть"] + [u"Перенести в «{}»".format(ws.Name) for ws in choice.candidates]
-            if choice.create_name:
+            if missing:
+                hint.Text = u"Подходящий набор не найден."
+            elif choice.create_name:
                 options.append(u"Создать и назначить «{}»".format(choice.create_name))
                 hint.Text = u"Отдельный набор «{}» отсутствует.".format(choice.create_name)
-            elif len(choice.candidates) > 1 and not matched:
+            elif len(choice.candidates) > 1 and not matched and suggested is None:
                 hint.Text = u"Подходят несколько наборов. Выберите один для переноса."
             else:
                 hint.Visibility = Visibility.Collapsed
+            if choice.candidates:
+                options.append(RENAME_ACTION)
+            options.append(u"Создать новый РН")
             combo.ItemsSource = options
-            combo.SelectedIndex = 1 if len(choice.candidates) == 1 and not matched else 0
+            combo.SelectedIndex = 1 if suggested is not None else 0
             combo.ToolTip = u"\n".join(options)
             if matched:
                 self.matched_rows.Children.Add(row)
-                if len(options) == 1:
-                    combo.Visibility = Visibility.Collapsed
-                    hint.Visibility = Visibility.Visible
-                    hint.Text = u"Изменений не требуется"
-                    hint.Foreground = self.datum_plan.Foreground
-                    continue
+            elif missing:
+                self.missing_rows.Children.Add(row)
             else:
                 self.choice_rows.Children.Add(row)
-            self.rows.append((choice, combo))
+            name_box = row.FindName("new_name")
+            name_box.Tag = name_box.Text = suggested.Name if suggested is not None else u""
+            target = row.FindName("rename_target")
+            target.ItemsSource = [ws.Name for ws in choice.candidates]
+            if len(choice.candidates) == 1 or suggested is not None:
+                target.SelectedIndex = 0
+                row.FindName("rename_name").Text = choice.candidates[0].Name
+            self.rows.append((choice, combo, name_box, row))
+            target.SelectionChanged += self.update_preview
+            row.FindName("rename_name").TextChanged += self.update_preview
             combo.SelectionChanged += self.update_preview
+            name_box.TextChanged += self.update_preview
 
         for group, panel, title in (
                 (self.matched_group, self.matched_rows, u"Уже в подходящем наборе"),
@@ -257,30 +301,76 @@ class WorksetChoiceWindow(forms.WPFWindow):
             self.instructions.Text = u"Наборы подобраны по имени файла. Чтобы пропустить связь, выберите «Оставить как есть»."
         else:
             self.heading.Text = u"Нет предложений по переносу связей"
-            self.instructions.Text = u"Проверьте настройки уровней и осей внизу окна."
-        for checkbox in (self.assign_datums, self.pin_datums):
+            self.instructions.Text = u"Проверьте настройки рабочих наборов и закрепления внизу окна."
+        for checkbox in (self.assign_datums, self.pin_datums, self.pin_links):
             checkbox.Checked += self.update_preview
             checkbox.Unchecked += self.update_preview
         self.update_preview()
         self.apply_button.Click += self.confirm
 
     def update_preview(self, sender=None, args=None):
-        links = sum(1 for choice, ws, create in self.selections() if ws is not None or create)
+        invalid = []
+        renames = {}
+        owners = {name.lower(): None for choice, ws, name in self.selections() if ws is None and name}
+        for choice, combo, box, row in self.rows:
+            index = combo.SelectedIndex
+            custom = index == combo.Items.Count - 1
+            rename = combo.SelectedItem == RENAME_ACTION
+            target = row.FindName("rename_target")
+            rename_box = row.FindName("rename_name")
+            if sender == combo and 0 < index <= len(choice.candidates):
+                target.SelectedIndex = index - 1
+                if box.Text == box.Tag:
+                    box.Tag = box.Text = choice.candidates[index - 1].Name
+            if sender == target and target.SelectedIndex >= 0:
+                rename_box.Text = target.SelectedItem
+            row.FindName("name_panel").Visibility = Visibility.Visible if custom else Visibility.Collapsed
+            row.FindName("rename_panel").Visibility = Visibility.Visible if rename else Visibility.Collapsed
+            hint = row.FindName("hint")
+            hint.Visibility = Visibility.Visible if hint.Text and not (custom or rename) else Visibility.Collapsed
+            message = u""
+            if rename:
+                ws = choice.candidates[target.SelectedIndex] if target.SelectedIndex >= 0 else None
+                message = rename_error(ws, rename_box.Text.strip(), renames, owners)
+            elif custom:
+                message = new_workset_error(box.Text.strip())
+            error = row.FindName("name_error")
+            error.Text = message
+            error.Visibility = Visibility.Visible if message else Visibility.Collapsed
+            if message:
+                invalid.append(choice.file_name)
+        if invalid:
+            self.apply_button.IsEnabled = False
+            self.preview.Text = u"Проверьте имя РН для связи «{}».".format(invalid[0])
+            return
+        links = sum(1 for choice, ws, name in self.selections() if ws is not None or name)
         datums = self.datum_count if self.assign_datums.IsChecked else 0
         pins = self.pin_count if self.pin_datums.IsChecked else 0
+        if self.pin_links.IsChecked:
+            pins += self.link_pin_count
         self.apply_button.IsEnabled = bool(links or datums or pins)
         self.preview.Text = u"Связей к переносу: {}   ·   Уровней и осей: {}   ·   Закрепить: {}".format(
             links, datums, pins)
 
     def confirm(self, sender, args):
-        self.DialogResult = True
+        if self.apply_button.IsEnabled:
+            self.DialogResult = True
 
     def selections(self):
-        for choice, combo in self.rows:
+        for choice, combo, box, row in self.rows:
             index = combo.SelectedIndex
             workset = choice.candidates[index - 1] if 0 < index <= len(choice.candidates) else None
-            create = bool(choice.create_name and index == len(choice.candidates) + 1)
-            yield choice, workset, create
+            name = None
+            if combo.SelectedItem == RENAME_ACTION:
+                selected = row.FindName("rename_target").SelectedIndex
+                if selected >= 0:
+                    workset = choice.candidates[selected]
+                    name = row.FindName("rename_name").Text.strip()
+            elif index == combo.Items.Count - 1:
+                name = box.Text.strip()
+            elif index == len(choice.candidates) + 1:
+                name = choice.create_name
+            yield choice, workset, name
 
 
 def get_priority_workset(names, worksets_by_name):
@@ -333,17 +423,27 @@ def main():
     report = EditorReport(doc)
     user_worksets = list(FilteredWorksetCollector(doc).OfKind(WorksetKind.UserWorkset))
     worksets_by_section = {}
+    parking_worksets = []
     for ws in user_worksets:
+        sections = get_sections(ws.Name)
+        if sections == (u"АР паркинг",) or (not sections and PARKING_CODES.intersection(
+                NAME_PART.findall(normalize_code(ws.Name)))):
+            parking_worksets.append(ws)
         if LINK_WORKSET_MARKER.upper() not in ws.Name.upper():
             continue
-        sections = get_sections(ws.Name)
         if len(sections) == 1:
             worksets_by_section.setdefault(sections[0], []).append(ws)
 
     choices_by_type = {}
+    links_to_pin = []
     for link in FilteredElementCollector(doc).OfClass(RevitLinkInstance).ToElements():
-        if report.is_element_edited(link) or report.is_element_edited(link.GetElementType()):
+        link_type = link.GetElementType()
+        if link_type is None or link_type.IsNestedLink:
             continue
+        if report.is_element_edited(link) or report.is_element_edited(link_type):
+            continue
+        if not link.Pinned:
+            links_to_pin.append(link)
         type_id = link.GetTypeId().GetIdValue()
         if type_id in choices_by_type:
             choices_by_type[type_id].links.append(link)
@@ -383,22 +483,30 @@ def main():
     if report.status_report:
         summary += u"\n" + report.status_report
     dialog = WorksetChoiceWindow(choices_by_type.values(), summary.strip(), u"\n".join(datum_summaries),
-                                 len(datum_assignments), len(datums_to_pin))
+                                 len(datum_assignments), len(datums_to_pin), len(links_to_pin),
+                                 sorted(parking_worksets, key=lambda ws: ws.Name))
     if not dialog.ShowDialog():
         return
 
     assignments = []
     planned_worksets = {}
-    for choice, workset, create in dialog.selections():
-        if create:
-            planned_worksets.setdefault(choice.create_name, []).extend(choice.links)
-        elif workset is not None:
+    names_by_key = {}
+    planned_renames = {}
+    for choice, workset, name in dialog.selections():
+        if workset is not None:
             assignments.extend((link, workset) for link in choice.links)
+            if name:
+                planned_renames[workset.Name] = (workset.Id, name)
+        elif name:
+            shared_name = names_by_key.setdefault(name.lower(), name)
+            planned_worksets.setdefault(shared_name, []).extend(choice.links)
     if not dialog.assign_datums.IsChecked:
         datum_assignments = []
     if not dialog.pin_datums.IsChecked:
         datums_to_pin = []
-    if not (assignments or planned_worksets or datum_assignments or datums_to_pin):
+    if not dialog.pin_links.IsChecked:
+        links_to_pin = []
+    if not (assignments or planned_worksets or datum_assignments or datums_to_pin or links_to_pin):
         return
 
     with revit.Transaction(u"BIM: Сопоставление РН") as transaction:
@@ -410,12 +518,14 @@ def main():
                 worksets_by_name[name] = workset
             assignments.extend((link, workset) for link in links)
         for link, workset in assignments:
-            set_link_ws(link, workset)
+            set_link_ws(link, workset, workset.Name in planned_renames)
+        for workset_id, new_name in planned_renames.values():
+            WorksetTable.RenameWorkset(doc, workset_id, new_name)
         for param, workset in datum_assignments:
             # WorksetId — отдельный тип Revit API, не ElementId.
             if not param.Set(workset.Id.IntegerValue):
                 raise Exception(u"Не удалось назначить рабочий набор «{}».".format(workset.Name))
-        for element in datums_to_pin:
+        for element in datums_to_pin + links_to_pin:
             element.Pinned = True
     if transaction.status != TransactionStatus.Committed:
         forms.alert(u"Revit не подтвердил транзакцию. Изменения не применены.",
